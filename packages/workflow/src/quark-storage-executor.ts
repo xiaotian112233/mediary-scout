@@ -218,6 +218,15 @@ export class QuarkStorageExecutor implements StorageExecutor {
         stoken,
       });
       await this.client.pollTask(taskId);
+      // Quark-only: unpack any compressed packs that just landed so their videos
+      // become materializable. Best-effort — failure leaves the archive intact.
+      try {
+        await this.unarchiveLandedArchives(safeDirectoryId, before, (m) =>
+          console.log(`[cloud-unarchive] ${this.profile.key}: ${m}`),
+        );
+      } catch {
+        /* never let unarchive break a normal transfer */
+      }
     } catch (error) {
       // Auth failures must surface so the worker freezes the drive — never absorbed.
       if (isQuarkAuthError(error)) {
@@ -385,6 +394,59 @@ export class QuarkStorageExecutor implements StorageExecutor {
   private async directoryContainsLargeVideo(directoryId: string): Promise<boolean> {
     const videos = await this.collectVideos(directoryId, directoryId);
     return videos.some((v) => v.sizeBytes >= this.minVideoSizeBytes);
+  }
+
+  /**
+   * Quark-only best-effort cloud unarchive: after a transfer, compressed packs
+   * (zip/rar/7z) that landed in the target dir are unpacked server-side so their
+   * videos can be counted/moved. Requires a paid Quark membership. Any failure
+   * (no membership / oversize / timeout) is swallowed and reported via callback
+   * — the original archive is left untouched and the run continues normally.
+   */
+  private async unarchiveLandedArchives(
+    directoryId: string,
+    beforeIds: Set<string>,
+    onLog?: (msg: string) => void,
+  ): Promise<string[]> {
+    // UC has no documented cloud-unarchive API; skip entirely for that profile.
+    if (this.profile.key !== "quark") return [];
+    const ARCHIVE_RE = /\.(zip|rar|7z|tar|gz|tgz)$/i;
+    let items: QuarkItem[];
+    try {
+      items = await this.client.listItems({ directoryId });
+    } catch {
+      return [];
+    }
+    const archives = items.filter(
+      (i) => !isDirectory(i) && ARCHIVE_RE.test(nameOf(i)) && idOf(i) && !beforeIds.has(idOf(i)!),
+    );
+    if (archives.length === 0) return [];
+    const unpacked: string[] = [];
+    for (const arc of archives) {
+      const fid = idOf(arc)!;
+      const name = nameOf(arc);
+      try {
+        onLog?.(`cloud-unarchive start: ${name}`);
+        const taskId = await this.client.unarchive({ fid, toPdirFid: directoryId });
+        const done = await this.client.pollTask(taskId);
+        if (!done) {
+          onLog?.(`cloud-unarchive timeout: ${name}`);
+          continue;
+        }
+        unpacked.push(fid);
+        onLog?.(`cloud-unarchive done: ${name}`);
+        // Remove the source archive so it never counts as junk / duplicate.
+        try {
+          await this.client.deleteFiles([fid]);
+        } catch {
+          onLog?.(`cloud-unarchive: could not delete source archive ${name}`);
+        }
+      } catch (e) {
+        // 31001 = not a member, 23008/oversize = cannot unpack: leave archive as-is.
+        onLog?.(`cloud-unarchive skipped ${name}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    return unpacked;
   }
 
   private async collectVideos(rootId: string, currentId: string, depth = 1): Promise<VideoFact[]> {

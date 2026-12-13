@@ -10,6 +10,8 @@ import {
 
 export interface CompositeResourceProviderOptions {
   providers: Array<{ name: string; provider: ResourceProvider }>;
+  /** 备胎源名称:仅当所有主源都失败或零候选时,才纳入这些源的候选。 */
+  fallbackNames?: string[];
   now?: () => string;
 }
 
@@ -17,10 +19,12 @@ const BTIH_RE = /urn:btih:([0-9a-z]+)/i;
 
 export class CompositeResourceProvider implements ResourceProvider {
   private readonly providers: Array<{ name: string; provider: ResourceProvider }>;
+  private readonly fallbackNames: Set<string>;
   private readonly now: () => string;
 
   constructor(options: CompositeResourceProviderOptions) {
     this.providers = options.providers;
+    this.fallbackNames = new Set(options.fallbackNames ?? []);
     this.now = options.now ?? (() => new Date().toISOString());
   }
 
@@ -33,6 +37,12 @@ export class CompositeResourceProvider implements ResourceProvider {
     const seen = new Set<string>();
     const sourceSnapshotIds: string[] = [];
     const healths: SourceHealth[] = [];
+    // Fallback sources (e.g. haisou) are only merged when every primary
+    // source failed or returned zero candidates, to avoid polluting the pool.
+    const primaryHasCandidates = settled.some((result, index) => {
+      if (this.fallbackNames.has(this.providers[index]!.name)) return false;
+      return result.status === 'fulfilled' && result.value.candidates.length > 0;
+    });
     for (const [index, result] of settled.entries()) {
       const name = this.providers[index]!.name;
       if (result.status !== "fulfilled") {
@@ -48,6 +58,7 @@ export class CompositeResourceProvider implements ResourceProvider {
       const own = result.value.sourceHealth;
       healths.push({ status: memberStatus(own?.status), source: name });
       sourceSnapshotIds.push(result.value.id);
+      if (this.fallbackNames.has(name) && primaryHasCandidates) continue;
       for (const candidate of result.value.candidates) {
         const key = dedupeKey(candidate);
         if (seen.has(key)) continue;

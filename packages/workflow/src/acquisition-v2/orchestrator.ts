@@ -291,10 +291,25 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   const searchProvider = request.jevJudge
     ? new JevPrefilterProvider({ inner: request.provider, target: jevTargetOf(request.target), judge: request.jevJudge })
     : request.provider;
+  // 机械候选评分:只给候选排相关性顺序(A/B 靠前、D 沉底),绝不删除任何候选,
+  // 最终取舍仍交 LLM 仲裁。年份锚定防电影第一部冒充第二部;别名含和谐名映射。
+  const gradingYear = typeof request.target.year === "string"
+    ? Number(request.target.year)
+    : request.target.year;
+  const gradingContext = {
+    title: request.target.title,
+    aliases: [...(request.target.aliases ?? [])],
+    seasons: request.target.kind === "tv" ? [...(request.target.seasons ?? [])] : [],
+    isChineseNative: /[\u4e00-\u9fa5]/.test(request.target.title),
+    ...(typeof gradingYear === "number" && Number.isFinite(gradingYear) && gradingYear > 0
+      ? { year: gradingYear }
+      : {}),
+  };
   const provider = new RealResourceProviderV2({
     provider: searchProvider,
     registry,
     workflowRunId: request.workflowRunId,
+    gradingContext,
     ...(request.deadLinkStore ? { deadLinkStore: request.deadLinkStore } : {}),
     // Re-read on every search (closure over the collectors declared below; first
     // called only once the agent searches).

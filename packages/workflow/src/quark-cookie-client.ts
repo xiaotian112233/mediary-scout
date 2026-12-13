@@ -96,6 +96,8 @@ export const UC_PROFILE: CloudDriveProfile = {
 };
 
 const DEFAULT_LIST_PAGE_SIZE = 50;
+/** Hard cap for automatic pagination so a misbehaving API can never loop forever. */
+const MAX_LIST_PAGES = 200;
 const DEFAULT_POLL_ATTEMPTS = 12;
 const DEFAULT_POLL_DELAY_MS = 800;
 const DEFAULT_HTTP_TIMEOUT_MS = 20_000;
@@ -205,17 +207,36 @@ export class QuarkCookieClient {
     this.pollDelayMs = options.pollDelayMs ?? DEFAULT_POLL_DELAY_MS;
   }
 
-  /** Immediate children of a directory (file/sort, one page; size covers a media leaf). */
+  /** Immediate children of a directory (file/sort).
+   *
+   *  When no explicit `page` is given, paginate until a short page (or the
+   *  hard cap) — callers such as listTree/dedupe/rename MUST see every file,
+   *  not just the first DEFAULT_LIST_PAGE_SIZE. Truncating here silently hid
+   *  all but 50 files (2026-12-12 凡人: 153 bare-number episodes never renamed).
+   *  An explicit `page` keeps the historical single-page semantics. */
   async listItems(input: { directoryId: string; page?: number; size?: number }): Promise<QuarkItem[]> {
-    const response = await this.getJson("/1/clouddrive/file/sort", [
-      ["pdir_fid", input.directoryId],
-      ["_page", String(input.page ?? 1)],
-      ["_size", String(input.size ?? DEFAULT_LIST_PAGE_SIZE)],
-      ["_fetch_total", "1"],
-      ["_sort", "file_type:asc,updated_at:desc"],
-    ]);
-    const data = unwrap(response, this.errCode("LIST_ITEMS_FAILED"));
-    return listFrom(data);
+    const size = input.size ?? DEFAULT_LIST_PAGE_SIZE;
+    const fetchPage = async (page: number): Promise<QuarkItem[]> => {
+      const response = await this.getJson("/1/clouddrive/file/sort", [
+        ["pdir_fid", input.directoryId],
+        ["_page", String(page)],
+        ["_size", String(size)],
+        ["_fetch_total", "1"],
+        ["_sort", "file_type:asc,updated_at:desc"],
+      ]);
+      const data = unwrap(response, this.errCode("LIST_ITEMS_FAILED"));
+      return listFrom(data);
+    };
+    if (input.page !== undefined) {
+      return fetchPage(input.page);
+    }
+    const all: QuarkItem[] = [];
+    for (let page = 1; page <= MAX_LIST_PAGES; page++) {
+      const batch = await fetchPage(page);
+      all.push(...batch);
+      if (batch.length < size) break;
+    }
+    return all;
   }
 
   /** A single file/directory's identity incl. its immediate parent (pdir_fid).
@@ -261,7 +282,9 @@ export class QuarkCookieClient {
     return stoken;
   }
 
-  /** Step 2: list the files inside a share (each carries share_fid_token for save). */
+  /** Step 2: list the files inside a share (each carries share_fid_token for save).
+   *  Same pagination contract as listItems: without explicit `page`, fetch all
+   *  pages so a large share (>50 entries) never loses episodes at selection time. */
   async listShareDetail(input: {
     pwd_id: string;
     stoken: string;
@@ -269,20 +292,33 @@ export class QuarkCookieClient {
     page?: number;
     size?: number;
   }): Promise<QuarkShareItem[]> {
-    const response = await this.getJson("/1/clouddrive/share/sharepage/detail", [
-      ["pwd_id", input.pwd_id],
-      ["stoken", input.stoken],
-      ["pdir_fid", input.pdirFid ?? "0"],
-      ["force", "0"],
-      ["_page", String(input.page ?? 1)],
-      ["_size", String(input.size ?? DEFAULT_LIST_PAGE_SIZE)],
-      ["_fetch_banner", "0"],
-      ["_fetch_share", "0"],
-      ["_fetch_total", "1"],
-      ["_sort", "file_type:asc,updated_at:desc"],
-    ]);
-    const data = unwrap(response, this.errCode("SHARE_DETAIL_FAILED"));
-    return listFrom(data) as QuarkShareItem[];
+    const size = input.size ?? DEFAULT_LIST_PAGE_SIZE;
+    const fetchPage = async (page: number): Promise<QuarkShareItem[]> => {
+      const response = await this.getJson("/1/clouddrive/share/sharepage/detail", [
+        ["pwd_id", input.pwd_id],
+        ["stoken", input.stoken],
+        ["pdir_fid", input.pdirFid ?? "0"],
+        ["force", "0"],
+        ["_page", String(page)],
+        ["_size", String(size)],
+        ["_fetch_banner", "0"],
+        ["_fetch_share", "0"],
+        ["_fetch_total", "1"],
+        ["_sort", "file_type:asc,updated_at:desc"],
+      ]);
+      const data = unwrap(response, this.errCode("SHARE_DETAIL_FAILED"));
+      return listFrom(data) as QuarkShareItem[];
+    };
+    if (input.page !== undefined) {
+      return fetchPage(input.page);
+    }
+    const all: QuarkShareItem[] = [];
+    for (let page = 1; page <= MAX_LIST_PAGES; page++) {
+      const batch = await fetchPage(page);
+      all.push(...batch);
+      if (batch.length < size) break;
+    }
+    return all;
   }
 
   /** Step 3: save selected share files into a destination directory; returns task_id. */
@@ -307,6 +343,27 @@ export class QuarkCookieClient {
     const taskId = stringValue(recordValue(data, "task_id"));
     if (!taskId) {
       throw new Error(`${this.errCode("SHARE_SAVE_FAILED")}: response missing data.task_id`);
+    }
+    return taskId;
+  }
+
+  /**
+   * Cloud-unarchive a compressed file (zip/rar/7z) already present in our drive.
+   * Requires a paid Quark membership (SVIP/88VIP); non-members get code 31001.
+   * Mirrors the upstream QASX implementation (POST /1/clouddrive/archive/unarchive).
+   * Returns the async task_id; call pollTask() then read unarchive_result.list.
+   * Only meaningful on the quark profile (UC has no equivalent documented API).
+   */
+  async unarchive(input: { fid: string; toPdirFid?: string }): Promise<string> {
+    const response = await this.postJson("/1/clouddrive/archive/unarchive", {
+      fid: input.fid,
+      select_mode: 1,
+      to_pdir_fid: input.toPdirFid ?? "0",
+    });
+    const data = unwrap(response, this.errCode("UNARCHIVE_FAILED"));
+    const taskId = stringValue(recordValue(data, "task_id"));
+    if (!taskId) {
+      throw new Error(`${this.errCode("UNARCHIVE_FAILED")}: response missing data.task_id`);
     }
     return taskId;
   }

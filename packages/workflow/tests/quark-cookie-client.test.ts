@@ -47,6 +47,45 @@ describe("QuarkCookieClient", () => {
     expect(requests[0]?.headers["Cookie"]).toBe("__uid=u");
   });
 
+  it("paginates all pages when no explicit page is given (fix: 153 hidden episodes)", async () => {
+    const requests: RecordedRequest[] = [];
+    const pages: Record<number, Array<{ fid: string; file_name: string }>> = {
+      1: [{ fid: "f1", file_name: "1.mkv" }, { fid: "f2", file_name: "2.mkv" }],
+      2: [{ fid: "f3", file_name: "3.mkv" }, { fid: "f4", file_name: "4.mkv" }],
+      3: [{ fid: "f5", file_name: "5.mkv" }], // short page -> stop
+    };
+    const client = new QuarkCookieClient({
+      cookie: "__uid=u",
+      fetchJson: record(requests, async (url) => {
+        const page = Number(new URL(url).searchParams.get("_page"));
+        return { code: 0, data: { list: pages[page] ?? [] } };
+      }),
+    });
+
+    const items = await client.listItems({ directoryId: "root_dir", size: 2 });
+
+    expect(items.map((i) => i.file_name)).toEqual(["1.mkv", "2.mkv", "3.mkv", "4.mkv", "5.mkv"]);
+    expect(requests.length).toBe(3);
+    expect(requests.map((r) => new URL(r.url).searchParams.get("_page"))).toEqual(["1", "2", "3"]);
+  });
+
+  it("keeps single-page semantics when an explicit page is requested", async () => {
+    const requests: RecordedRequest[] = [];
+    const client = new QuarkCookieClient({
+      cookie: "__uid=u",
+      fetchJson: record(requests, async () => ({
+        code: 0,
+        data: { list: [{ fid: "x", file_name: "x.mkv" }, { fid: "y", file_name: "y.mkv" }] },
+      })),
+    });
+
+    const items = await client.listItems({ directoryId: "root_dir", size: 2, page: 2 });
+
+    expect(items).toHaveLength(2);
+    expect(requests.length).toBe(1);
+    expect(new URL(requests[0]!.url).searchParams.get("_page")).toBe("2");
+  });
+
   it("createFolder posts to /file and returns the new fid", async () => {
     const requests: RecordedRequest[] = [];
     const client = new QuarkCookieClient({

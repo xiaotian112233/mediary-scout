@@ -5,6 +5,7 @@ import type { CandidateRegistry } from "./candidate-registry.js";
 import { deadLinkKey, type DeadLinkStore } from "./dead-links.js";
 import { brandOfUrl, candidateDriveLabel, resourceLinkKey } from "./resource-link.js";
 import type { ResourceProviderV2, ResourceSnapshotV2 } from "./fake-provider.js";
+import { gradeCandidates, type GradingContext } from "./candidate-grader.js";
 
 /**
  * Phase 6 — the real PanSou provider as a ResourceProviderV2. It runs the real
@@ -39,6 +40,11 @@ export interface RealResourceProviderV2Options {
   };
   /** resourceLinkKey → the note for that link. Absent = no history this run. */
   linkHistory?: ReadonlyMap<string, string>;
+  /** Mechanical candidate grading. When set, surviving candidates are REORDERED
+   *  by grade (A/B first, D last) before reaching the agent — never dropped. This
+   *  keeps the most relevant titles inside the agent's truncated search view and
+   *  leaves every decision (including the final pick) to the LLM. */
+  gradingContext?: GradingContext;
 }
 
 export class RealResourceProviderV2 implements ResourceProviderV2 {
@@ -48,6 +54,7 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
   private readonly deadLinkStore: DeadLinkStore | undefined;
   private readonly rejectedResources: RealResourceProviderV2Options["rejectedResources"];
   private readonly linkHistory: ReadonlyMap<string, string> | undefined;
+  private readonly gradingContext: GradingContext | undefined;
   private readonly observedSnapshots = new Map<string, ResourceSnapshot>();
   /** real snapshot id → `sN`. Content-addressed providers repeat a snapshot id
    *  across keywords; the same snapshot keeps the same alias. */
@@ -60,6 +67,7 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
     this.deadLinkStore = options.deadLinkStore;
     this.rejectedResources = options.rejectedResources;
     this.linkHistory = options.linkHistory;
+    this.gradingContext = options.gradingContext;
   }
 
   /** The domain snapshots observed this run (deduped by id — content-addressed
@@ -136,15 +144,34 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
     const distinctBrandCount = new Set(resolvedBrands.filter((b): b is NonNullable<typeof b> => b !== null)).size;
     const includeDriveTags = distinctBrandCount > 1;
 
+    // 机械评分只做排序、绝不删除候选。A/B 级(标题+年份匹配)排前进入 agent 的
+    // 截断视野,D 级(疑似同名异作/无相关词)沉底但仍完整保留——LLM 仍可做最终仲裁,
+    // 和谐名等评分器盲区也有别名兜底,不会因排序而丢失任何资源。
+    let orderedKept = kept;
+    if (this.gradingContext && kept.length > 1) {
+      const gradeOrder = gradeCandidates(
+        kept.map((candidate) => ({ id: candidate.id, title: candidate.title })),
+        this.gradingContext,
+      );
+      const rankById = new Map(gradeOrder.ranked.map((g, index) => [g.id, index]));
+      orderedKept = [...kept].sort(
+        (a, b) => (rankById.get(a.id) ?? 0) - (rankById.get(b.id) ?? 0),
+      );
+    }
+    const orderedBrands = orderedKept.map((candidate) => {
+      const rawUrl = candidate.providerPayload?.["url"];
+      return (typeof rawUrl === "string" ? brandOfUrl(rawUrl) : null) ?? (candidate.type !== "manual" ? candidate.type : null);
+    });
+
     return {
       id: snapshotAlias,
       keyword: snapshot.keyword,
-      candidates: kept.map((candidate, idx) => {
+      candidates: orderedKept.map((candidate, idx) => {
         const postedAt = postedAtFromDatetime(candidate.providerPayload?.["datetime"]);
         const rawUrl = candidate.providerPayload?.["url"];
         const linkKey = typeof rawUrl === "string" ? resourceLinkKey(rawUrl) : null;
         const linkHistory = linkKey ? this.linkHistory?.get(linkKey) : undefined;
-        const drive = includeDriveTags ? (resolvedBrands[idx] ?? undefined) : undefined;
+        const drive = includeDriveTags ? (orderedBrands[idx] ?? undefined) : undefined;
         const driveLabel = drive ? candidateDriveLabel(drive) : undefined;
         const rawSize = candidate.providerPayload?.["sizeBytes"];
         const sizeBytes = includeDriveTags && typeof rawSize === "number" && Number.isFinite(rawSize) && rawSize > 0

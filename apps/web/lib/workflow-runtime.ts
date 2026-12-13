@@ -15,6 +15,7 @@ import {
   CompositeResourceProvider,
   ProwlarrResourceProvider,
   HaisouResourceProvider,
+  YunsoResourceProvider,
   createJevJudge,
   DEFAULT_JEV_BASE_URL,
   type JevJudge,
@@ -2637,6 +2638,12 @@ export async function getWorkerResourceProvider(
           },
         }),
       },
+      {
+        name: "yunso",
+        // 小云搜索:公开 JSON 接口,无需 key。作为并行源加入(不放 fallbackNames),
+        // 与 PanSou/海搜并集去重 —— PanSou 抖动(0↔900)时补召回,治「时有时无」。
+        provider: new YunsoResourceProvider({ allowedTypes }),
+      },
     ];
     if (kinds.includes("prowlarr")) {
       const prowlarr = await getProwlarrConfig(settings);
@@ -2658,7 +2665,7 @@ export async function getWorkerResourceProvider(
       });
     }
     return providers.length > 1
-      ? new CompositeResourceProvider({ providers })
+      ? new CompositeResourceProvider({ providers, fallbackNames: ["haisou"] })
       : providers[0]!.provider;
   }
   fakeResourceProvider ??= new FakeResourceProvider({

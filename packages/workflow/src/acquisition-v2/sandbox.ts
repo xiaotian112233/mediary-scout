@@ -8,6 +8,8 @@ import {
 import type { AssrtCandidate, AssrtSubtitleFile, AssrtProviderPort } from "../subtitle-provider.js";
 import type { ResourceProviderV2, ResourceSnapshotV2 } from "./fake-provider.js";
 import type { SimTreeFile, StorageV2, TransferAttemptResult } from "./storage-115-simulator.js";
+import { normalizeSeasonNames, inferSeasonFileEpisodeCode } from "./season-names.js";
+import { dedupeSeasonFiles } from "./episode-dedupe.js";
 import { isSystemicTransferBlockMessage } from "./transfer-block.js";
 import { animeSearchTabooWarnings, type SearchProfile } from "./search-profile.js";
 import type { AuditEvent } from "../domain.js";
@@ -1201,7 +1203,11 @@ export class TaskSandbox {
    *  (§2/§5). Scope guard: every fileId must currently be in THIS task's staging. */
   async moveToSeason(input: {
     moves: Array<{ season?: number; fileIds: string[] }>;
-  }): Promise<{ seasons: Record<number, SimTreeFile[]>; staging: SimTreeFile[] }> {
+  }): Promise<{
+    seasons: Record<number, SimTreeFile[]>;
+    staging: SimTreeFile[];
+    dedupe?: Array<{ season: number; kept: number; deleted: number; warnings: number }>;
+  }> {
     if (!this.storage || !this.stagingDirectoryId) {
       throw new Error("SANDBOX: no storage/staging handle configured");
     }
@@ -1278,12 +1284,91 @@ export class TaskSandbox {
     }
     // Force-reread every touched target season + staging for one-shot verification.
     const seasons: Record<number, SimTreeFile[]> = {};
+    // S02E05 normalization for scrapers (VidHub/Infuse/Emby): after files land,
+    // rename ONLY videos whose episode code is confidently inferable for this
+    // season; unparseable names are left untouched. Never affects DB obtained
+    // marks, so no duplicate downloads / missed episodes. Best-effort: a rename
+    // failure is logged, never fails the move.
+    const normalizeResults: Array<{ season: number; renamed: number; skipped: number }> = [];
+    const dedupeResults: Array<{ season: number; kept: number; deleted: number; warnings: number }> = [];
     for (const move of resolved) {
       if (move.season !== undefined) {
-        seasons[move.season] = await this.listTreeOf(move.targetDir);
+        let dirFiles = await this.listTreeOf(move.targetDir);
+        // Deterministic same-episode dedupe MUST run before canonical rename:
+        // two versions of E44 both renamed to 仙逆.S01E44.mkv collide with
+        // 夸克 23008 and the loser silently keeps its raw name. Only ids this
+        // run materialized may be deleted — the user's pre-existing library
+        // file (protectedFiles) is never touched, and a file backing a
+        // reported replacement stays. Best effort: never fail the whole move.
+        const deletableIds = new Set(
+          move.fileIds.filter(
+            (id) =>
+              this.materializedBy.has(id) &&
+              !this.protectedFiles.has(id) &&
+              !this.fileBackedEpisode.has(id),
+          ),
+        );
+        if (deletableIds.size > 0 && dirFiles.length > 0) {
+          try {
+            const outcome = await dedupeSeasonFiles(
+              this.storage,
+              move.targetDir,
+              dirFiles,
+              move.season,
+              deletableIds,
+              (message) =>
+                console.log("[episode-dedupe] season " + move.season + ": " + message),
+            );
+            if (outcome.plan.deleted.length > 0) {
+              const removedIds = outcome.plan.deleted.map((item) => item.id);
+              this.markThrown(removedIds);
+              for (const fileId of removedIds) this.unmovedFileIds.delete(fileId);
+              dirFiles = outcome.directory;
+              console.log(
+                "[episode-dedupe] season " +
+                  move.season +
+                  " kept " +
+                  outcome.plan.kept.length +
+                  ", deleted " +
+                  removedIds.length +
+                  ", warnings " +
+                  outcome.plan.warnings.length,
+              );
+            }
+            dedupeResults.push({
+              season: move.season,
+              kept: outcome.plan.kept.length,
+              deleted: outcome.plan.deleted.length,
+              warnings: outcome.plan.warnings.length,
+            });
+          } catch (error) {
+            console.log(
+              "[episode-dedupe] skip dedupe error: " +
+                (error instanceof Error ? error.message : String(error)),
+            );
+          }
+        }
+        seasons[move.season] = dirFiles;
+        const title = this.titleTerms[0];
+        if (title && dirFiles.length > 0) {
+          try {
+            const nr = await normalizeSeasonNames(this.storage, move.targetDir, dirFiles, move.season, title);
+            if (nr.renamed.length) {
+              console.log("[season-names] season " + move.season + " renamed " + nr.renamed.length + ": " + nr.renamed.map(function(r){return r.from+" -> "+r.to;}).join(" | "));
+              seasons[move.season] = await this.listTreeOf(move.targetDir);
+            }
+            normalizeResults.push({ season: move.season, renamed: nr.renamed.length, skipped: nr.skipped.length });
+          } catch (e) {
+            console.log("[season-names] skip normalization error: " + (e instanceof Error ? e.message : String(e)));
+          }
+        }
       }
     }
-    return { seasons, staging: await this.listTreeOf(this.stagingDirectoryId) };
+    return {
+      seasons,
+      staging: await this.listTreeOf(this.stagingDirectoryId),
+      ...(dedupeResults.length > 0 ? { dedupe: dedupeResults } : {}),
+    };
   }
 
   /** Delete agent-chosen files from a named scoped directory (the dedup
@@ -1346,7 +1431,9 @@ export class TaskSandbox {
    *  the mark; which episodes that transfer carried stays the agent's judgment. The
    *  mark still neither counts toward coverage nor leaves the sandbox in finish()
    *  until reportReplacement records the episode replaced (see countsAsObtained). */
-  async markObtained(input: { codes: string[]; subtitleFallback?: boolean }): Promise<{ confirmed: string[] }> {
+  async markObtained(
+    input: { codes: string[]; subtitleFallback?: boolean },
+  ): Promise<{ confirmed: string[]; rejected?: Array<{ code: string; reason: string }> }> {
     if (this.replace && this.succeededCandidates.size === 0) {
       const guarded = this.replaceGuardedEpisodes();
       const early = input.codes.filter((code) => guarded.has(code));
@@ -1356,15 +1443,77 @@ export class TaskSandbox {
         );
       }
     }
+    // 落盘校验(根治「标了 obtained 但实盘无文件 → 空 file_ids 假 present」):
+    // TV 任务里 agent 会误把没真正落盘的集 markObtained(实测遮天 E14/E71/E117/E130
+    // 季目录里根本没有视频)。这里在写入 obtainedCodes 前按季目录扫一次:目录里
+    // 有视频、却唯独找不到该 code 对应的文件 → 拒绝该 code,让下次巡检重找。
+    // 防误杀:目录 0 视频(夸克秒传列表滞后)时整批放行,绝不因列表延迟误拒合法落盘。
+    const rejected: Array<{ code: string; reason: string }> = [];
+    const confirmed: string[] = [];
+    const seasonDirCache = new Map<number, Set<string>>();
     for (const code of input.codes) {
-      this.obtainedCodes.add(code);
+      if (this.seasonDirs.size === 0) {
+        // 电影任务无季目录/集号,按原样放行。
+        this.obtainedCodes.add(code);
+        confirmed.push(code);
+        continue;
+      }
+      const seasonMatch = /^S(\d+)E\d+$/.exec(code);
+      const season: number | null = seasonMatch ? Number(seasonMatch[1]) : null;
+      const dirId = season === null ? undefined : this.seasonDirs.get(season);
+      if (!dirId || season === null) {
+        // 无法定位季目录:不拦(避免误杀),交 agent 自行判断。
+        this.obtainedCodes.add(code);
+        confirmed.push(code);
+        continue;
+      }
+      // 此处 season/dirId 均已确认非空。
+      const seasonNum: number = season;
+      let codesInDir = seasonDirCache.get(seasonNum);
+      if (codesInDir === undefined) {
+        codesInDir = new Set<string>();
+        try {
+          const tree = await this.listTreeOf(dirId);
+          let videoCount = 0;
+          for (const file of tree) {
+            if (!file.isVideo) continue;
+            videoCount += 1;
+            const inferred = inferSeasonFileEpisodeCode(
+              file.path.split("/").pop() ?? file.path,
+              seasonNum,
+              null,
+            );
+            if (inferred) codesInDir!.add(inferred);
+          }
+          // 目录里一个视频都没有 → 判为列表滞后,标记 skip 校验。
+          if (videoCount === 0) codesInDir!.add("__SKIP_EMPTY_DIR__");
+        } catch {
+          // 列目录失败:放行(不因存储抖动误杀)。
+          codesInDir!.add("__SKIP_LIST_ERROR__");
+        }
+        seasonDirCache.set(seasonNum, codesInDir);
+      }
+      if (
+        codesInDir.has("__SKIP_EMPTY_DIR__") ||
+        codesInDir.has("__SKIP_LIST_ERROR__") ||
+        codesInDir.has(code)
+      ) {
+        this.obtainedCodes.add(code);
+        confirmed.push(code);
+      } else {
+        rejected.push({
+          code,
+          reason: `季目录里没有可识别为 ${code} 的视频文件(markObtained 落盘校验拒绝,请确认文件已 moveToSeason 后再标记)`,
+        });
+        console.log("[markObtained] rejected not-landed code " + code + " (no matching video in season directory)");
+      }
     }
     // Movie 中文字幕软兜底: the agent landed a raw-name match without a confirmed
     // 中文 sub track (budget exhausted). Sticky so finish() can flag 可能无中字.
     if (input.subtitleFallback) {
       this.subtitleFallbackUsed = true;
     }
-    return { confirmed: input.codes };
+    return rejected.length > 0 ? { confirmed, rejected } : { confirmed };
   }
 
   /** TV/anime clean-up: wipe THIS task's staging dir wholesale after the agent has

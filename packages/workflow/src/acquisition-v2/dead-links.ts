@@ -8,8 +8,9 @@
 
 import { parseGuangYaShareUrl } from "../guangya-client.js";
 import { parsePan115ShareUrl } from "../storage-115-executor.js";
+import { parseQuarkShareUrl } from "../quark-storage-executor.js";
 
-export type DeadLinkKind = "pan115" | "magnet" | "guangya";
+export type DeadLinkKind = "pan115" | "magnet" | "guangya" | "quark";
 
 /**
  * How long a SOFT (magnet) dead-link is honored before it resurrects (becomes
@@ -67,6 +68,13 @@ const GUANGYA_DEATH_MESSAGE = /分享已失效|分享链接错误|分享不存�
 /** How long a 光鸭 share death is honored. SOFT: an unlistable share (restricted by
  *  its owner, content under review) can become usable again. */
 export const GUANGYA_DEAD_LINK_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
+
+/**
+ * 夸克空壳/死链的回避时长。SOFT(会复活:分享可能被重新上传、秒传可能延迟),
+ * 且只在 agent 实转确认「目标目录未出现新视频」后记录,绝不因一次网络抖动拉黑。
+ * 7 天后自动复活重试,避免永久埋没真资源。
+ */
+export const QUARK_DEAD_LINK_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const MAGNET_BTIH = /btih:([0-9a-fA-F]{40})/;
 
 /**
@@ -90,6 +98,12 @@ export function deadLinkKey(url: string): { key: string; kind: DeadLinkKind } | 
   const guangya = parseGuangYaShareUrl(url);
   if (guangya) {
     return { key: `guangya:${guangya.shareId}`, kind: "guangya" };
+  }
+  // 夸克分享按 pwd_id 归一定位:host/查询串/口令都不影响身份。空壳分享项目录内没有视频,
+  // 转存后秒传差集为 0,据此软回收 7 天,避免反复在同一空壳上浪费转存次数。
+  const quark = parseQuarkShareUrl(url);
+  if (quark) {
+    return { key: `quark:${quark.pwdId.toLowerCase()}`, kind: "quark" };
   }
   return null;
 }
@@ -117,6 +131,18 @@ export function deadLinkReason(
   const message = attempt.providerMessage ?? "";
   if (kind === "guangya") {
     return attempt.status === "failed" && GUANGYA_DEATH_MESSAGE.test(message) ? message : null;
+  }
+  if (kind === "quark") {
+    // 夸克空壳:转存成功(链接活着)但目标目录秒传差集为 0 —— 分享里没有可用视频。
+    // 仅此一种确定性信号判死,且是 SOFT(走 QUARK_DEAD_LINK_TTL_MS 自动复活)。
+    // 明确的分享失效/过期文案同样算死。网络抖动/任务超时一律不记(防误杀)。
+    if (
+      (attempt.status === "no_target_change" && /未出现新视频|no_target_change/.test(message)) ||
+      (attempt.status === "failed" && /分享已失效|链接已过期|分享不存在|分享已取消/.test(message))
+    ) {
+      return message || "quark share materialized no video (empty shell)";
+    }
+    return null;
   }
   if (DEATH_MESSAGE.test(message)) {
     return message;
