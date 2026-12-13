@@ -18,6 +18,8 @@ import {
   SELECTION_PREFERENCE_SETTING_KEY,
   PREFERRED_LANGUAGE_SETTING_KEY,
   DAILY_SWEEP_TIME_SETTING_KEY,
+  DAILY_SWEEP_TIMES_SETTING_KEY,
+  MAX_DAILY_SWEEP_TIMES,
   PANSOU_BASE_URL_SETTING_KEY,
   PANSOU_HEALTH_SETTING_KEY,
   PROWLARR_BASE_URL_SETTING_KEY,
@@ -34,6 +36,7 @@ export interface AgentConfigView {
   selectionPreference: string | undefined;
   preferredLanguage: string | undefined;
   dailySweepTime: string;
+  dailySweepTimes?: string[];
   pansouBaseUrl: string | null;
   prowlarr: { baseURL: string; apiKey: string | null } | null;
   tmdbApiKey: string | null;
@@ -91,6 +94,7 @@ export async function readAgentConfig(accountId: string): Promise<AgentConfigVie
     selectionPreference,
     preferredLanguage: language,
     dailySweepTime: sweepTime,
+    dailySweepTimes: sweepTime.split(',').map((s) => s.trim()).filter(Boolean),
     pansouBaseUrl: pansou,
     prowlarr: prowlarr.baseURL
       ? { baseURL: prowlarr.baseURL, apiKey: maskSecret(prowlarr.apiKey) }
@@ -111,6 +115,7 @@ export interface AgentConfigWriteInput {
   selectionPreference?: string;
   preferredLanguage?: string;
   dailySweepTime?: string;
+  dailySweepTimes?: string[];
   pansouBaseUrl?: string;
   prowlarr?: { baseURL?: string; apiKey?: string };
   tmdbApiKey?: string;
@@ -186,16 +191,30 @@ export async function writeAgentConfig(
     updated.push("preferredLanguage");
   }
 
-  if (input.dailySweepTime !== undefined) {
-    if (!/^\d{2}:\d{2}$/.test(input.dailySweepTime)) {
-      return { ok: false, field: "dailySweepTime", message: "时间格式应为 HH:MM" };
+  if (input.dailySweepTimes !== undefined || input.dailySweepTime !== undefined) {
+    const rawSlots =
+      input.dailySweepTimes !== undefined
+        ? input.dailySweepTimes
+        : input.dailySweepTime!.split(",").map((slot) => slot.trim()).filter(Boolean);
+    if (rawSlots.length === 0 || rawSlots.length > MAX_DAILY_SWEEP_TIMES) {
+      return { ok: false, field: "dailySweepTimes", message: "巡检时段数量超出范围" };
     }
-    const [hours, minutes] = input.dailySweepTime.split(":").map(Number);
-    if (hours! > 23 || minutes! > 59) {
-      return { ok: false, field: "dailySweepTime", message: "时间超出范围" };
+    const normalized: string[] = [];
+    for (const slot of rawSlots) {
+      if (!/^\d{2}:\d{2}$/.test(slot)) {
+        return { ok: false, field: "dailySweepTimes", message: "时间格式应为 HH:MM" };
+      }
+      const [hours, minutes] = slot.split(":").map(Number);
+      if (hours! > 23 || minutes! > 59) {
+        return { ok: false, field: "dailySweepTimes", message: "时间超出范围" };
+      }
+      if (!normalized.includes(slot)) normalized.push(slot);
     }
-    await repository.setSetting(DAILY_SWEEP_TIME_SETTING_KEY, input.dailySweepTime);
-    updated.push("dailySweepTime");
+    normalized.sort();
+    await repository.setSetting(DAILY_SWEEP_TIMES_SETTING_KEY, JSON.stringify(normalized));
+    await repository.setSetting(DAILY_SWEEP_TIME_SETTING_KEY, normalized[0]!);
+    if (input.dailySweepTimes !== undefined) updated.push("dailySweepTimes");
+    if (input.dailySweepTime !== undefined) updated.push("dailySweepTime");
   }
 
   if (input.llm) {

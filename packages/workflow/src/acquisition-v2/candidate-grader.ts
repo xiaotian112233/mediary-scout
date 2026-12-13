@@ -78,6 +78,12 @@ export interface GradingContext {
    *  year-less release stays a plausible B, never auto-killed). `0`/negative =
    *  year unknown → title match alone is a B (cannot verify identity). */
   year?: number;
+  /** Optional target media form ("tv" | "anime" | "movie") to prevent 同名漫剧混入
+   *  (e.g. 2020 3D anime 凡人修仙传 landing inside 2025 live-action TV 凡人修仙传). */
+  mediaKind?: "tv" | "anime" | "movie";
+  /** Optional premiere year for TV/anime tasks so same-title reboots/adaptations
+   *  (e.g. 大主宰 2019 vs 2023, 凡人修仙传 2020 vs 2025) downgrade on year mismatch. */
+  releaseYear?: number;
 }
 
 export interface GradingResult {
@@ -111,6 +117,8 @@ const COMPLETE_MARKER = /全集|全\s*\d+\s*集|complete|完结|更新至|全季
  *  国漫). These can never be the tracked target. */
 const DIFFERENT_WORK_MARKER =
   /电影版|剧场版|OVA|特别篇|番外|外传|前传|衍生|真人版|\bSP\b|特别版|剪辑版/i;
+const ANIME_WORK_MARKER = /动漫|动画版?|番剧|国漫|动态漫|3D版|2D版|年番/i;
+const LIVE_ACTION_WORK_MARKER = /真人版|剧集版|电视剧版/i;
 
 /** Season markers — `第N季`, `Sxx`, `Season N`, plus the invisible-season forms
  *  of issue #21 (`3.全集`, bare `N季`, range `1-10季`). */
@@ -377,11 +385,31 @@ export function gradeCandidate(
     return makeGraded(candidate, "B", reasons, hasChineseSub, seasons, quality);
   }
 
-  // C — names the target but is a DIFFERENT work from the same IP (电影版/真人版…).
+  // C — names the target but is a DIFFERENT work from the same IP (电影版/真人版/动漫版…).
+  if (context.mediaKind === "tv") {
+    const animeMatch = ANIME_WORK_MARKER.exec(candidate.title)?.[0];
+    if (animeMatch) {
+      reasons.push(`疑似同名异作（真人剧集目标命中动画标记：${animeMatch}）`);
+      return makeGraded(candidate, "C", reasons, hasChineseSub, seasons, quality);
+    }
+  } else if (context.mediaKind === "anime") {
+    const liveMatch = LIVE_ACTION_WORK_MARKER.exec(candidate.title)?.[0];
+    if (liveMatch) {
+      reasons.push(`疑似同名异作（动画目标命中真人剧标记：${liveMatch}）`);
+      return makeGraded(candidate, "C", reasons, hasChineseSub, seasons, quality);
+    }
+  }
   if (DIFFERENT_WORK_MARKER.test(candidate.title)) {
     const match = DIFFERENT_WORK_MARKER.exec(candidate.title)?.[0];
     reasons.push(`疑似同名异作（${match}）`);
     return makeGraded(candidate, "C", reasons, hasChineseSub, seasons, quality);
+  }
+  if (context.releaseYear && context.releaseYear > 0) {
+    const candidateYear = yearInTitle(candidate.title);
+    if (candidateYear !== null && candidateYear !== context.releaseYear) {
+      reasons.push(`首播年份不符:${candidateYear}(目标 ${context.releaseYear}),疑似同名漫剧/重制版`);
+      return makeGraded(candidate, "C", reasons, hasChineseSub, seasons, quality);
+    }
   }
 
   // C — the title names a season this task does NOT cover (another season's pack).
