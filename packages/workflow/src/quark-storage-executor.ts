@@ -26,6 +26,11 @@ import {
 } from "./quark-cookie-client.js";
 
 const MAX_RECURSIVE_COLLECT_DEPTH = 6;
+/** Best-effort cloud unarchive caps: a share can carry dozens of nested packs
+ *  and each failed oversize pack still costs an unarchive call, so bound both
+ *  the tree walk and how many packs we attempt per transfer. */
+const MAX_UNARCHIVE_PER_TRANSFER = 30;
+const MAX_UNARCHIVE_DIRS_VISITED = 60;
 const DEFAULT_MAX_WRITE_SCOPE_DEPTH = 8;
 const DEFAULT_MIN_VIDEO_SIZE_BYTES = 10 * 1024 * 1024;
 /** UC's folder listing lags ~900ms behind a create (measured 2026-10-23); a
@@ -398,10 +403,14 @@ export class QuarkStorageExecutor implements StorageExecutor {
 
   /**
    * Quark-only best-effort cloud unarchive: after a transfer, compressed packs
-   * (zip/rar/7z) that landed in the target dir are unpacked server-side so their
-   * videos can be counted/moved. Requires a paid Quark membership. Any failure
-   * (no membership / oversize / timeout) is swallowed and reported via callback
-   * — the original archive is left untouched and the run continues normally.
+   * (zip/rar/7z) that landed in the target dir — INCLUDING nested subfolders of
+   * a preserved share tree — are unpacked server-side so their videos can be
+   * counted/moved. The old version only looked at the top level, so a share
+   * whose packs sat inside a subfolder (e.g. 大主宰's 01-20.zip under a season
+   * folder) never got unpacked at all: this walks the landed tree instead.
+   * Requires a paid Quark membership. Any failure (no membership / oversize /
+   * timeout) is swallowed and reported via callback — the original archive is
+   * left untouched and the run continues normally.
    */
   private async unarchiveLandedArchives(
     directoryId: string,
@@ -411,23 +420,53 @@ export class QuarkStorageExecutor implements StorageExecutor {
     // UC has no documented cloud-unarchive API; skip entirely for that profile.
     if (this.profile.key !== "quark") return [];
     const ARCHIVE_RE = /\.(zip|rar|7z|tar|gz|tgz)$/i;
-    let items: QuarkItem[];
+
+    // Walk the transferred tree (bounded by depth + a directory budget) collecting
+    // archives that were NOT already present before this transfer. Unpacking into
+    // each archive's own parent keeps its internal layout intact; listVideoFiles
+    // walks recursively, so the extracted videos still become materialized.
+    interface ArchiveHit { fid: string; name: string; parentId: string }
+    const archives: ArchiveHit[] = [];
+    const visited = new Set<string>();
+    const collect = async (currentId: string, depth: number): Promise<void> => {
+      if (depth > MAX_RECURSIVE_COLLECT_DEPTH || visited.has(currentId)) return;
+      if (visited.size >= MAX_UNARCHIVE_DIRS_VISITED) return;
+      visited.add(currentId);
+      let items: QuarkItem[];
+      try {
+        items = await this.client.listItems({ directoryId: currentId });
+      } catch {
+        return;
+      }
+      for (const item of items) {
+        if (isDirectory(item)) {
+          const childId = idOf(item);
+          if (childId) await collect(childId, depth + 1);
+          continue;
+        }
+        const fid = idOf(item);
+        const name = nameOf(item);
+        if (fid && ARCHIVE_RE.test(name) && !beforeIds.has(fid)) {
+          archives.push({ fid, name, parentId: currentId });
+        }
+      }
+    };
     try {
-      items = await this.client.listItems({ directoryId });
+      await collect(directoryId, 1);
     } catch {
       return [];
     }
-    const archives = items.filter(
-      (i) => !isDirectory(i) && ARCHIVE_RE.test(nameOf(i)) && idOf(i) && !beforeIds.has(idOf(i)!),
-    );
     if (archives.length === 0) return [];
+
+    const attempts = archives.slice(0, MAX_UNARCHIVE_PER_TRANSFER);
+    if (archives.length > attempts.length) {
+      onLog?.(`cloud-unarchive: ${archives.length} archives found, capped at ${attempts.length}`);
+    }
     const unpacked: string[] = [];
-    for (const arc of archives) {
-      const fid = idOf(arc)!;
-      const name = nameOf(arc);
+    for (const { fid, name, parentId } of attempts) {
       try {
         onLog?.(`cloud-unarchive start: ${name}`);
-        const taskId = await this.client.unarchive({ fid, toPdirFid: directoryId });
+        const taskId = await this.client.unarchive({ fid, toPdirFid: parentId });
         const done = await this.client.pollTask(taskId);
         if (!done) {
           onLog?.(`cloud-unarchive timeout: ${name}`);
