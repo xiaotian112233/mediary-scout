@@ -67,3 +67,4 @@ docs/images/devto-cover.*
 
 # The updater/deploy shared lock file (scripts/deploy.sh + updater/run-update.sh).
 /.update.lock
+BUILD_COMMIT

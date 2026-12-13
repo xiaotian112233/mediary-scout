@@ -1,0 +1,23 @@
+# Fast package-only image: NO npm ci, NO next build.
+# Expects prebuilt artifacts produced by `npm run build:web` on the host:
+#   apps/web/.next/standalone, apps/web/.next/static, apps/web/public
+# plus scripts/reset-password.mjs and a BUILD_COMMIT file at the build context root.
+# Building this image is just a few COPY layers -> seconds, not minutes.
+ARG DOCKER_MIRROR
+ARG NODE_IMAGE=node:22-slim
+
+FROM ${DOCKER_MIRROR:+${DOCKER_MIRROR}/library/}${NODE_IMAGE} AS runner
+WORKDIR /app
+ENV NODE_ENV=production
+ENV PORT=3000
+ENV HOSTNAME=0.0.0.0
+
+COPY apps/web/.next/standalone ./
+COPY apps/web/.next/static ./apps/web/.next/static
+COPY apps/web/public ./apps/web/public
+COPY scripts/reset-password.mjs ./scripts/reset-password.mjs
+COPY BUILD_COMMIT ./BUILD_COMMIT
+RUN mkdir -p /app/data
+
+EXPOSE 3000
+CMD ["node", "apps/web/server.js"]
