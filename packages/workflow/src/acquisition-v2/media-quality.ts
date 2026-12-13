@@ -44,10 +44,8 @@ const RE_HDR10_PLUS = /(?:^|[^a-z0-9])(hdr10\+|hdr10plus)(?:[^a-z0-9]|$)/i;
 const RE_HDR = /(?:^|[^a-z0-9])(hdr10|hdr|hlg)(?:[^a-z0-9]|$)/i;
 
 // NOTE: do NOT include bare `ts`/`tc` tokens here. `.ts`/`.m2ts` are legitimate
-// video containers (see DEFAULT_VIDEO_EXTENSIONS), and matching them would score a
-// normal episode as a CAM release (-2500) and get it deleted as a "low-quality
-// duplicate" by episode-dedupe. The unambiguous long forms (hdts/telesync/hdtc/
-// telecine) plus 枪版/抢先版 cover real pre-release rips without that false positive.
+// video containers, and matching them would score a normal episode as a CAM
+// release (-2500) and get it deleted as a "low-quality duplicate".
 const RE_CAM =
   /(?:^|[^a-z0-9])(cam|camrip|hdcam|hdts|telesync|hdtc|telecine|scr|dvdscr|r5)(?:[^a-z0-9]|$)|枪版|抢先版|尝鲜版|偷拍/i;
 const RE_DISC_IMAGE = /\.(iso|img|mds|nrg)$|(?:^|[^a-z0-9])(bdmv|bd25|bd50|bd66|bd100|uhd[\s._-]*iso|原盘iso)(?:[^a-z0-9]|$)/i;

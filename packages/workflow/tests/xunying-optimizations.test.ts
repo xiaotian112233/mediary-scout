@@ -31,8 +31,6 @@ describe("media-quality — high-bitrate & HDR release scoring", () => {
   });
 
   it("does NOT mistake the .ts/.m2ts video container for a TS (telesync) CAM release", () => {
-    // Regression: a bare `ts` token used to score a normal .ts episode as CAM
-    // (-2500) and get it deleted as a low-quality duplicate by episode-dedupe.
     const tsEpisode = parseMediaQuality("Show.S01E05.ts", 3e9);
     const m2tsEpisode = parseMediaQuality("Show.S01E06.m2ts", 3e9);
     const realCam = parseMediaQuality("Dune.2024.1080p.HDCAM.抢先版.mp4", 2e9);

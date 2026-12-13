@@ -353,12 +353,12 @@ export function rankCandidateSources(
       continue;
     }
     const mergedPassword = existing.password || item.password;
-    const mergedSize = Math.max(existing.sizeBytes ?? 0, item.sizeBytes ?? 0) || undefined;
+    const rawMergedSize = Math.max(existing.sizeBytes ?? 0, item.sizeBytes ?? 0);
+    const mergedSize = rawMergedSize > 0 ? rawMergedSize : undefined;
     const mergedDatetime = existing.datetime || item.datetime;
     merged.set(canonicalKey, {
       ...existing,
       title: existing.title.length >= item.title.length ? existing.title : item.title,
-      // exactOptionalPropertyTypes: omit the key entirely rather than assign undefined.
       ...(mergedPassword ? { password: mergedPassword } : {}),
       ...(mergedSize !== undefined ? { sizeBytes: mergedSize } : {}),
       ...(mergedDatetime ? { datetime: mergedDatetime } : {}),

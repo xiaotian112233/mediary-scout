@@ -107,3 +107,4 @@ export * from "./acquisition-v2/media-quality.js";
 export * from "./acquisition-v2/smart-advisor.js";
 export * from "./acquisition-v2/quark-library-audit.js";
 export * from "./acquisition-v2/notion-tri-sync.js";
+export * from "./acquisition-v2/v6-optimizations.js";
