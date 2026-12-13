@@ -41,6 +41,23 @@ const STRIP_NOTICE =
 /** Threshold for large snapshot digestion hint (病3). */
 const LARGE_SNAPSHOT_DIGEST_THRESHOLD = 10;
 
+/**
+ * 全集覆盖完工门槛 (2026-12-13 用户强诉求: 要的是从 E01 到最新集连着能看,
+ * 不是「拿到最新一批就收工」)。普通追更任务在 need 未补齐时, declareFinish
+ * 会拒绝, 逼 agent 继续为缺失集换词搜索/分段找包。Search too few distinct
+ * keywords while a large coverage gap remains => the agent almost certainly
+ * only grabbed the newest pack and never tried the early episodes (大主宰
+ * E01-70 空). MIN_GAP_SEARCHES is deliberately low — it blocks the obvious
+ * "one pack then finish" behavior, not legitimate short searches.
+ */
+const MIN_GAP_SEARCHES = 3;
+/** A gap of this many episodes or more is "large" and triggers the guard. */
+const LARGE_GAP_EPISODES = 3;
+/** Max times the finish guard will refuse before letting it through, so a
+ *  genuinely-uncovered episode (和谐/删除, 仙逆 E11 etc.) cannot trap the run
+ *  in a finish↔search ping-pong until the step cap. */
+const MAX_FINISH_GUARD_REFUSALS = 3;
+
 /** 预搜(raw 预热)拿到**不可用**结果(unreachable / protocol_error 快照,或 provider
  *  直接抛错)时的退避重试间隔。生产实测源抖动多在 60 秒内自愈(2026-09 前那次持续
  *  11 天的 PanSou 抖动也是间歇的),5 秒窗口的救率高;重试仍坏就落首搜那份,不无限
@@ -431,6 +448,8 @@ export class TaskSandbox {
   private readonly searchCountByKeyword = new Map<string, number>();
   private readonly observedSnapshots = new Map<string, ResourceSnapshotV2>();
   private readonly obtainedCodes = new Set<string>();
+  /** 完工门槛已拒绝 finish 的次数 (see MAX_FINISH_GUARD_REFUSALS). */
+  private finishGuardRefusals = 0;
   /** Set when the agent landed a movie via the 中文字幕 last-resort fallback (no
    *  confirmed 中字). Surfaced in finish() → notification 可能无中文字幕(兜底). */
   private subtitleFallbackUsed = false;
@@ -1615,7 +1634,42 @@ export class TaskSandbox {
         );
       }
     }
+
+    // 全集覆盖完工门槛 (2026-12-13): 普通追更任务在 need 还差一大截时,
+    // 不许 agent 拿最新一批就 finish。典型翻车: 大主宰已播 103 集, agent 搜
+    // 2 次、拿到 E71-103 就收工, 前 70 集永远空着。这里在缺口够大 (≥3 集)
+    // 且没为缺口做过像样的搜索 (<3 个不同词) 时拒绝第一次 finish, 把错误
+    // 交回 agent 继续分段找早期集。有硬上限: 拒绝 3 次后放行, 让「确实被
+    // 和谐/删除」的集 (仙逆 E11/E12…) 能正常以 partial 收尾, 不被门槛困死。
+    // movie / replace 不走这条路 (movie 的 need 是单 token;
+    // replace 有自己的 report 门槛)。recovery 任务的 need 通常为空, 不满足
+    // 大缺口条件, 自然不受影响。
+    if (!this.replace && !this.isMovieNeed()) {
+      const missing = this.missingNeed();
+      const distinctSearches = this.seenKeywords.size;
+      if (
+        missing.length >= LARGE_GAP_EPISODES &&
+        distinctSearches < MIN_GAP_SEARCHES &&
+        this.finishGuardRefusals < MAX_FINISH_GUARD_REFUSALS
+      ) {
+        this.finishGuardRefusals += 1;
+        const sample = missing.slice(0, Math.min(12, missing.length)).join(",");
+        throw new Error(
+          `SANDBOX_COVERAGE_GAP: 还有 ${missing.length} 集没拿到(${sample}${missing.length > 12 ? "…" : ""}),` +
+            `而你只搜了 ${distinctSearches} 个关键词。用户要的是从第一集到最新集都能看——` +
+            `不许只拿最新一批就 finish。请继续:① 对缺失的早期集换词搜索(剧名+集数区间/` +
+            `原名/英文/不同画质词),② 分段找包,把早期缺的集补齐,③ 每次转存后 inspectTargetDir ` +
+            `复核落盘。确实全网都拿不到的集(被和谐/已删除),在真实搜索后保持缺失即可,` +
+            `不要为了凑数转存不相干资源。`,
+        );
+      }
+    }
     return this.finish();
+  }
+
+  /** True when this task's coverage need is the single synthetic MOVIE token. */
+  private isMovieNeed(): boolean {
+    return this.need.length === 1 && this.need[0] === "MOVIE";
   }
 
   /** Requested or rejected episodes with no reportReplacement yet, in request order. */
