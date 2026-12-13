@@ -210,8 +210,15 @@ export class QuarkStorageExecutor implements StorageExecutor {
       const passcode = stringValue(input.candidate.providerPayload["password"]) || parsed.passcode;
       const stoken = await this.client.getShareToken({ pwd_id: parsed.pwdId, passcode });
       const shareItems = await this.client.listShareDetail({ pwd_id: parsed.pwdId, stoken, pdirFid: "0" });
-      const fidList = shareItems.map((i) => stringValue(i.fid)).filter(Boolean);
-      const fidTokenList = shareItems.map((i) => stringValue(i.share_fid_token)).filter(Boolean);
+      const fidList: string[] = [];
+      const fidTokenList: string[] = [];
+      for (const item of shareItems) {
+        const fid = stringValue(item.fid);
+        const token = stringValue(item.share_fid_token);
+        if (!fid || !token) continue;
+        fidList.push(fid);
+        fidTokenList.push(token);
+      }
       if (fidList.length === 0) {
         throw new Error(`${this.profile.errorPrefix}_TRANSFER_FAILED: share has no transferable files`);
       }
@@ -420,70 +427,87 @@ export class QuarkStorageExecutor implements StorageExecutor {
     // UC has no documented cloud-unarchive API; skip entirely for that profile.
     if (this.profile.key !== "quark") return [];
     const ARCHIVE_RE = /\.(zip|rar|7z|tar|gz|tgz)$/i;
+    // Secondary multi-part archive volumes (.part2.rar, .part02.rar, .7z.002, .zip.002, .r00, .z01)
+    // are unpacked automatically when volume 1 is extracted and fail if submitted directly.
+    const SECONDARY_VOLUME_RE = /\.part0*(?:[2-9]|\d{2,})\.(?:rar|zip|7z)$|\.(?:zip|7z|rar)\.(?:00[2-9]|0[1-9]\d|[1-9]\d{2})$|\.(?:r\d{2}|z\d{2})$/i;
 
     // Walk the transferred tree (bounded by depth + a directory budget) collecting
     // archives that were NOT already present before this transfer. Unpacking into
     // each archive's own parent keeps its internal layout intact; listVideoFiles
     // walks recursively, so the extracted videos still become materialized.
     interface ArchiveHit { fid: string; name: string; parentId: string }
-    const archives: ArchiveHit[] = [];
-    const visited = new Set<string>();
-    const collect = async (currentId: string, depth: number): Promise<void> => {
-      if (depth > MAX_RECURSIVE_COLLECT_DEPTH || visited.has(currentId)) return;
-      if (visited.size >= MAX_UNARCHIVE_DIRS_VISITED) return;
-      visited.add(currentId);
-      let items: QuarkItem[];
-      try {
-        items = await this.client.listItems({ directoryId: currentId });
-      } catch {
-        return;
-      }
-      for (const item of items) {
-        if (isDirectory(item)) {
-          const childId = idOf(item);
-          if (childId) await collect(childId, depth + 1);
-          continue;
-        }
-        const fid = idOf(item);
-        const name = nameOf(item);
-        if (fid && ARCHIVE_RE.test(name) && !beforeIds.has(fid)) {
-          archives.push({ fid, name, parentId: currentId });
-        }
-      }
-    };
-    try {
-      await collect(directoryId, 1);
-    } catch {
-      return [];
-    }
-    if (archives.length === 0) return [];
-
-    const attempts = archives.slice(0, MAX_UNARCHIVE_PER_TRANSFER);
-    if (archives.length > attempts.length) {
-      onLog?.(`cloud-unarchive: ${archives.length} archives found, capped at ${attempts.length}`);
-    }
     const unpacked: string[] = [];
-    for (const { fid, name, parentId } of attempts) {
-      try {
-        onLog?.(`cloud-unarchive start: ${name}`);
-        const taskId = await this.client.unarchive({ fid, toPdirFid: parentId });
-        const done = await this.client.pollTask(taskId);
-        if (!done) {
-          onLog?.(`cloud-unarchive timeout: ${name}`);
-          continue;
-        }
-        unpacked.push(fid);
-        onLog?.(`cloud-unarchive done: ${name}`);
-        // Remove the source archive so it never counts as junk / duplicate.
+    const attemptedIds = new Set<string>();
+    for (let pass = 0; pass < 2 && unpacked.length < MAX_UNARCHIVE_PER_TRANSFER; pass += 1) {
+      const archives: ArchiveHit[] = [];
+      const visited = new Set<string>();
+      const collect = async (currentId: string, depth: number): Promise<void> => {
+        if (depth > MAX_RECURSIVE_COLLECT_DEPTH || visited.has(currentId)) return;
+        if (visited.size >= MAX_UNARCHIVE_DIRS_VISITED) return;
+        visited.add(currentId);
+        let items: QuarkItem[];
         try {
-          await this.client.deleteFiles([fid]);
+          items = await this.client.listItems({ directoryId: currentId });
         } catch {
-          onLog?.(`cloud-unarchive: could not delete source archive ${name}`);
+          return;
         }
-      } catch (e) {
-        // 31001 = not a member, 23008/oversize = cannot unpack: leave archive as-is.
-        onLog?.(`cloud-unarchive skipped ${name}: ${e instanceof Error ? e.message : String(e)}`);
+        for (const item of items) {
+          if (isDirectory(item)) {
+            const childId = idOf(item);
+            if (childId) await collect(childId, depth + 1);
+            continue;
+          }
+          const fid = idOf(item);
+          const name = nameOf(item);
+          if (
+            fid &&
+            ARCHIVE_RE.test(name) &&
+            !SECONDARY_VOLUME_RE.test(name) &&
+            !beforeIds.has(fid) &&
+            !attemptedIds.has(fid)
+          ) {
+            archives.push({ fid, name, parentId: currentId });
+          }
+        }
+      };
+      try {
+        await collect(directoryId, 1);
+      } catch {
+        break;
       }
+      if (archives.length === 0) break;
+
+      const remainingBudget = MAX_UNARCHIVE_PER_TRANSFER - attemptedIds.size;
+      const attempts = archives.slice(0, remainingBudget);
+      if (archives.length > attempts.length) {
+        onLog?.(`cloud-unarchive: ${archives.length} archives found, capped at ${attempts.length}`);
+      }
+      let unpackedThisPass = 0;
+      for (const { fid, name, parentId } of attempts) {
+        attemptedIds.add(fid);
+        try {
+          onLog?.(`cloud-unarchive start: ${name}`);
+          const taskId = await this.client.unarchive({ fid, toPdirFid: parentId });
+          const done = await this.client.pollTask(taskId);
+          if (!done) {
+            onLog?.(`cloud-unarchive timeout: ${name}`);
+            continue;
+          }
+          unpacked.push(fid);
+          unpackedThisPass += 1;
+          onLog?.(`cloud-unarchive done: ${name}`);
+          // Remove the source archive so it never counts as junk / duplicate.
+          try {
+            await this.client.deleteFiles([fid]);
+          } catch {
+            onLog?.(`cloud-unarchive: could not delete source archive ${name}`);
+          }
+        } catch (e) {
+          // 31001 = not a member, 23008/oversize = cannot unpack: leave archive as-is.
+          onLog?.(`cloud-unarchive skipped ${name}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+      if (unpackedThisPass === 0) break;
     }
     return unpacked;
   }

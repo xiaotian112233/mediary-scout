@@ -8,9 +8,11 @@
 
 import { parseGuangYaShareUrl } from "../guangya-client.js";
 import { parsePan115ShareUrl } from "../storage-115-executor.js";
-import { parseQuarkShareUrl } from "../quark-storage-executor.js";
+import { parsePan123ShareUrl } from "../pan123-storage-executor.js";
+import { parseQuarkShareUrl, parseUcShareUrl } from "../quark-storage-executor.js";
+import { parseTianyiShareUrl } from "../tianyi-storage-executor.js";
 
-export type DeadLinkKind = "pan115" | "magnet" | "guangya" | "quark";
+export type DeadLinkKind = "pan115" | "magnet" | "guangya" | "quark" | "uc" | "pan123" | "tianyi";
 
 /**
  * How long a SOFT (magnet) dead-link is honored before it resurrects (becomes
@@ -103,7 +105,19 @@ export function deadLinkKey(url: string): { key: string; kind: DeadLinkKind } | 
   // 转存后秒传差集为 0,据此软回收 7 天,避免反复在同一空壳上浪费转存次数。
   const quark = parseQuarkShareUrl(url);
   if (quark) {
-    return { key: `quark:${quark.pwdId.toLowerCase()}`, kind: "quark" };
+    return { key: `quark:${quark.pwdId}`, kind: "quark" };
+  }
+  const uc = parseUcShareUrl(url);
+  if (uc) {
+    return { key: `uc:${uc.pwdId}`, kind: "uc" };
+  }
+  const pan123 = parsePan123ShareUrl(url);
+  if (pan123) {
+    return { key: `pan123:${pan123.shareKey}`, kind: "pan123" };
+  }
+  const tianyi = parseTianyiShareUrl(url);
+  if (tianyi) {
+    return { key: `tianyi:${tianyi.shareCode}`, kind: "tianyi" };
   }
   return null;
 }
@@ -132,7 +146,7 @@ export function deadLinkReason(
   if (kind === "guangya") {
     return attempt.status === "failed" && GUANGYA_DEATH_MESSAGE.test(message) ? message : null;
   }
-  if (kind === "quark") {
+  if (kind === "quark" || kind === "uc" || kind === "pan123" || kind === "tianyi") {
     // 夸克空壳:转存成功(链接活着)但目标目录秒传差集为 0 —— 分享里没有可用视频。
     // 仅此一种确定性信号判死,且是 SOFT(走 QUARK_DEAD_LINK_TTL_MS 自动复活)。
     // 明确的分享失效/过期文案同样算死。网络抖动/任务超时一律不记(防误杀)。

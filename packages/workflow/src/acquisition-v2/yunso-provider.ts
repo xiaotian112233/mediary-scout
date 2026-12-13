@@ -137,9 +137,8 @@ export class YunsoResourceProvider implements ResourceProvider {
 
     const envelope = asRecord(raw);
     if (envelope["code"] !== 0) {
-      // code != 0 = 上游明确拒绝（限流/风控/参数错）。当天再问也是同样结果，
-      // 熔断到 UTC 日切，像 haisou 遇到 CREDITS_EXHAUSTED_CODE 那样处理。
-      this.exhaustedOn = utcDay(this.now());
+      // 连续 3 次上游返回非 0 才熔断到 UTC 日切，避免单次瞬时风控/抖动误封全天。
+      this.noteFailure();
       return emptySnapshot(snapshotId, keyword, this.now(), {
         status: "unreachable",
         source: "yunso",
@@ -241,9 +240,12 @@ function isNetDiskUrl(url: string): boolean {
 /** yunso 给的是毫秒 epoch 字符串（如 "1796427236000"）。转成 ISO 形式，
  *  下游 postedAtFromDatetime 只认 YYYY-MM-DD 开头的字符串。 */
 function toDatetime(value: unknown): string {
-  if (typeof value !== "string" || !value) return "";
-  const ms = Number(value);
-  if (!Number.isFinite(ms) || ms <= 0) return "";
+  if (typeof value !== "string" && typeof value !== "number") return "";
+  if (typeof value === "string" && !value.trim()) return "";
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return "";
+  // Support both 10-digit Unix seconds and 13-digit Unix milliseconds.
+  const ms = num < 1e11 ? num * 1000 : num;
   const at = new Date(ms);
   return Number.isNaN(at.getTime()) ? "" : at.toISOString();
 }

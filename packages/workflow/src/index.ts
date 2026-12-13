@@ -102,3 +102,6 @@ export {
   createGuardedDnsLookup,
   isPrivateOrReservedIp,
 } from "./safe-external-url.js";
+
+export * from "./acquisition-v2/media-quality.js";
+export * from "./acquisition-v2/smart-advisor.js";

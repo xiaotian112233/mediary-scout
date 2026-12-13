@@ -1477,7 +1477,11 @@ export class TaskSandbox {
         confirmed.push(code);
         continue;
       }
-      const seasonMatch = /^S(\d+)E\d+$/.exec(code);
+      const normEp = /^S(\d+)E(\d+)$/i.exec(code);
+      const canonicalCode = normEp
+        ? `S${String(Number(normEp[1])).padStart(2, "0")}E${String(Number(normEp[2])).padStart(2, "0")}`
+        : code;
+      const seasonMatch = /^S(\d+)E\d+$/i.exec(canonicalCode);
       const season: number | null = seasonMatch ? Number(seasonMatch[1]) : null;
       const dirId = season === null ? undefined : this.seasonDirs.get(season);
       if (!dirId || season === null) {
@@ -1515,7 +1519,7 @@ export class TaskSandbox {
       if (
         codesInDir.has("__SKIP_EMPTY_DIR__") ||
         codesInDir.has("__SKIP_LIST_ERROR__") ||
-        codesInDir.has(code)
+        codesInDir.has(code) || codesInDir.has(canonicalCode)
       ) {
         this.obtainedCodes.add(code);
         confirmed.push(code);

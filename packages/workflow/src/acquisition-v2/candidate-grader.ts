@@ -1,4 +1,5 @@
 import { foldToSimplified } from "../t2s-table.js";
+import { parseMediaQuality } from "./media-quality.js";
 
 /**
  * Candidate grading for the fast path (zero-LLM acquisition). The agent used to
@@ -151,6 +152,20 @@ function cnToNumber(value: string): number {
   if (trimmed === "十") {
     return 10;
   }
+  if (trimmed.length === 2 && trimmed[0] === "十" && CN_DIGITS[trimmed[1]!] !== undefined) {
+    return 10 + CN_DIGITS[trimmed[1]!]!;
+  }
+  if (trimmed.length === 2 && trimmed[1] === "十" && CN_DIGITS[trimmed[0]!] !== undefined) {
+    return CN_DIGITS[trimmed[0]!]! * 10;
+  }
+  if (
+    trimmed.length === 3 &&
+    trimmed[1] === "十" &&
+    CN_DIGITS[trimmed[0]!] !== undefined &&
+    CN_DIGITS[trimmed[2]!] !== undefined
+  ) {
+    return CN_DIGITS[trimmed[0]!]! * 10 + CN_DIGITS[trimmed[2]!]!;
+  }
   return Number.NaN;
 }
 
@@ -202,10 +217,11 @@ export function seasonRangeInTitle(title: string): [number, number] | null {
  *  unverifiable candidate (never auto-killed), while a mismatched year flags the
  *  同名异作/remake. */
 export function yearInTitle(title: string): number | null {
-  YEAR_MARKER.lastIndex = 0;
-  const match = YEAR_MARKER.exec(title);
-  YEAR_MARKER.lastIndex = 0;
-  return match ? Number(match[0]) : null;
+  const matches = title.match(/\b(?:19|20)\d{2}\b/g);
+  if (!matches || matches.length === 0) return null;
+  // Titles like "1917 (2019)" or "Blade Runner 2049 (2017)" embed a year inside
+  // the title before the release year; the trailing year is the release year.
+  return Number(matches[matches.length - 1]);
 }
 
 /**
@@ -275,6 +291,7 @@ function looseTitleMatches(candidate: string, terms: readonly string[]): boolean
       foldedCandidate.length <= foldedTerm.length
         ? [foldedCandidate, foldedTerm]
         : [foldedTerm, foldedCandidate];
+    if (needle.length < Math.max(2, Math.ceil(haystack.length * 0.5))) return false;
     return isSubsequence(needle, haystack);
   });
 }
@@ -425,7 +442,7 @@ function makeGraded(
     id: candidate.id,
     title: candidate.title,
     grade,
-    score: scoreFor(grade, hasChineseSub, quality, seasons),
+    score: scoreFor(grade, hasChineseSub, quality, seasons, candidate.title),
     reasons,
     hasChineseSub,
     seasonNumbers: seasons,
@@ -440,9 +457,12 @@ function scoreFor(
   hasChineseSub: boolean,
   quality: string | null,
   seasons: number[],
+  title = "",
 ): number {
-  const base = grade === "A" ? 400 : grade === "B" ? 300 : grade === "C" ? 200 : 100;
-  return base + (hasChineseSub ? 40 : 0) + (quality ? 20 : 0) + (seasons.length > 0 ? 10 : 0);
+  const base = grade === "A" ? 4000 : grade === "B" ? 3000 : grade === "C" ? 2000 : 1000;
+  const media = title ? parseMediaQuality(title) : null;
+  const mediaBonus = media ? Math.max(-400, Math.min(450, Math.round(media.score / 10))) : quality ? 20 : 0;
+  return base + (hasChineseSub ? 120 : 0) + mediaBonus + (seasons.length > 0 ? 30 : 0);
 }
 
 const GRADE_ORDER: Record<CandidateGrade, number> = { A: 0, B: 1, C: 2, D: 3 };

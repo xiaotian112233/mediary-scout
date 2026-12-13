@@ -12,6 +12,7 @@
  * - An episode whose code cannot be inferred is KEPT with a warning — never guessed.
  * - Quality is ranked from filename labels; ties break on real byte size.
  */
+import { compareMediaQuality, formatQualityLabel } from "./media-quality.js";
 import { inferSeasonFileEpisodeCode } from "./season-names.js";
 import type { SimTreeFile, StorageV2 } from "./storage-115-simulator.js";
 
@@ -97,10 +98,12 @@ export function planEpisodeDedupe(
       kept.push(describe(bucket[0]!, code));
       continue;
     }
-    const ranked = [...bucket].sort((a, b) => {
-      const byQuality = qualityRank(BASE_NAME(b.path)) - qualityRank(BASE_NAME(a.path));
-      return byQuality !== 0 ? byQuality : b.sizeBytes - a.sizeBytes;
-    });
+    const ranked = [...bucket].sort((a, b) =>
+      compareMediaQuality(
+        { name: BASE_NAME(a.path), sizeBytes: a.sizeBytes },
+        { name: BASE_NAME(b.path), sizeBytes: b.sizeBytes },
+      ),
+    );
     const winner = ranked[0]!;
     kept.push(describe(winner, code));
     const dropped: DedupeFile[] = [];
@@ -187,7 +190,7 @@ export async function dedupeSeasonFiles(
       deletedIds.length +
       " lower-quality duplicate(s): " +
       plan.deleted
-        .map((item) => `${item.code} ${item.rank}p/$${item.sizeBytes} ${item.name}`)
+        .map((item) => `${item.code} [${formatQualityLabel(item.name, item.sizeBytes)}] ${item.name}`)
         .join(" | "),
   );
   return { plan, directory: await storage.listTree({ directoryId }) };

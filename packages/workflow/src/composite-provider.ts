@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { resourceLinkKey } from "./acquisition-v2/resource-link.js";
 import type { ResourceCandidate, ResourceSnapshot } from "./domain.js";
 import type { ResourceProvider } from "./ports.js";
 import {
@@ -34,7 +35,7 @@ export class CompositeResourceProvider implements ResourceProvider {
     );
 
     const merged: ResourceCandidate[] = [];
-    const seen = new Set<string>();
+    const seenIndex = new Map<string, number>();
     const sourceSnapshotIds: string[] = [];
     const healths: SourceHealth[] = [];
     // Fallback sources (e.g. haisou) are only merged when every primary
@@ -61,8 +62,25 @@ export class CompositeResourceProvider implements ResourceProvider {
       if (this.fallbackNames.has(name) && primaryHasCandidates) continue;
       for (const candidate of result.value.candidates) {
         const key = dedupeKey(candidate);
-        if (seen.has(key)) continue;
-        seen.add(key);
+        const existingIndex = seenIndex.get(key);
+        if (existingIndex !== undefined) {
+          const existing = merged[existingIndex]!;
+          const mergedPayload = { ...existing.providerPayload };
+          for (const field of ["password", "datetime", "sizeBytes", "rawType"] as const) {
+            const cur = mergedPayload[field];
+            const incoming = candidate.providerPayload[field];
+            if ((cur === undefined || cur === null || cur === "") && incoming !== undefined && incoming !== null && incoming !== "") {
+              mergedPayload[field] = incoming;
+            }
+          }
+          merged[existingIndex] = {
+            ...existing,
+            title: existing.title.length >= candidate.title.length ? existing.title : candidate.title,
+            providerPayload: mergedPayload,
+          };
+          continue;
+        }
+        seenIndex.set(key, merged.length);
         merged.push(candidate);
       }
     }
@@ -112,6 +130,8 @@ function dedupeKey(candidate: ResourceCandidate): string {
   if (typeof url === "string" && url) {
     const m = BTIH_RE.exec(url);
     if (m) return `btih:${m[1]!.toLowerCase()}`;
+    const canonical = resourceLinkKey(url);
+    if (canonical) return `link:${canonical.toLowerCase()}`;
     return `url:${url}`;
   }
   return `id:${candidate.id}`;

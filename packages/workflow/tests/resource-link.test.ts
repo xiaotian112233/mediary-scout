@@ -19,7 +19,7 @@ describe("resourceLinkKey — a resource's link identity for rejections and reco
   });
 
   it("夸克 / 123 / 天翼 shares, which dead-link tracking leaves out, get a key of their own — the same share under any passcode or fragment", () => {
-    expect(deadLinkKey("https://pan.quark.cn/s/1a2B3c4D")).toBeNull();
+    expect(deadLinkKey("https://pan.quark.cn/s/1a2B3c4D")).toEqual({ key: "quark:1a2B3c4D", kind: "quark" });
     expect(resourceLinkKey("https://pan.quark.cn/s/1a2B3c4D")).toBe("quark:1a2B3c4D");
     expect(resourceLinkKey("https://pan.quark.cn/s/1a2B3c4D?pwd=abcd#/list/share")).toBe("quark:1a2B3c4D");
 
