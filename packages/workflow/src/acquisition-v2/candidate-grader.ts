@@ -1,5 +1,6 @@
 import { foldToSimplified } from "../t2s-table.js";
 import { parseMediaQuality } from "./media-quality.js";
+import { promoteBareTitleCandidates } from "./v7-optimizations.js";
 
 /**
  * Candidate grading for the fast path (zero-LLM acquisition). The agent used to
@@ -84,6 +85,8 @@ export interface GradingContext {
   /** Optional premiere year for TV/anime tasks so same-title reboots/adaptations
    *  (e.g. 大主宰 2019 vs 2023, 凡人修仙传 2020 vs 2025) downgrade on year mismatch. */
   releaseYear?: number;
+  /** Consecutive dead-link failures seen so far; >= 3 promotes exact bare-title shares. */
+  consecutiveDeadLinks?: number;
 }
 
 export interface GradingResult {
@@ -504,10 +507,18 @@ export function gradeCandidates(
   graded.sort(
     (a, b) => GRADE_ORDER[a.grade] - GRADE_ORDER[b.grade] || b.score - a.score,
   );
+  const ranked =
+    (context.consecutiveDeadLinks ?? 0) > 0
+      ? promoteBareTitleCandidates(
+          graded,
+          [context.title, ...context.aliases],
+          context.consecutiveDeadLinks ?? 0,
+        )
+      : graded;
   return {
-    ranked: graded,
-    uniqueTopGrade: graded.length > 0 && graded[0]!.grade === "A",
-    top: graded[0] ?? null,
+    ranked,
+    uniqueTopGrade: ranked.length > 0 && ranked[0]!.grade === "A",
+    top: ranked[0] ?? null,
   };
 }
 

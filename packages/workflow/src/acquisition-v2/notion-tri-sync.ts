@@ -1,3 +1,4 @@
+import { reconcileDiskEpisodesWithMissing } from "./v7-optimizations.js";
 export type MediaryMediaType = "anime" | "tv" | "movie";
 
 export type NotionMediaLabel = "动漫" | "剧集" | "电影";
@@ -32,6 +33,7 @@ export interface QuarkFolderObservation {
   isDuplicateOfTmdbId?: number;
   needsRenameOrSubtitleFix?: boolean;
   note?: string;
+  diskFilenames?: string[];
 }
 
 export interface NotionTriSyncRowProperties {
@@ -165,8 +167,28 @@ export function buildNotionTriSyncPlan(input: {
   for (const item of input.mediaryItems) {
     const key = triSyncRowKey(item.tmdbId, item.seasonNumber);
     const quark = quarkByKey.get(key);
-    const missingCount = item.missingAired.length;
-    const normalizedStatus = normalizeTrackedMovieStatus(item);
+    const reconciled =
+      quark?.diskFilenames && quark.diskFilenames.length > 0
+        ? reconcileDiskEpisodesWithMissing(
+            quark.diskFilenames,
+            item.missingAired,
+            item.seasonNumber,
+          )
+        : null;
+    const effectiveMissingAired = reconciled ? reconciled.remainingMissing : item.missingAired;
+    const effectiveObtainedCount = reconciled
+      ? item.obtainedCount + reconciled.matchedOnDisk.length
+      : item.obtainedCount;
+    const effectiveItem = reconciled
+      ? {
+          ...item,
+          obtainedCount: effectiveObtainedCount,
+          missingAired: effectiveMissingAired,
+          status: reconciled.shouldMarkCompleted ? "completed" : item.status,
+        }
+      : item;
+    const missingCount = effectiveMissingAired.length;
+    const normalizedStatus = normalizeTrackedMovieStatus(effectiveItem);
 
     let diagnosis: NotionDiagnosisLabel = "正常";
     let statusLabel: NotionStatusLabel =
@@ -187,7 +209,7 @@ export function buildNotionTriSyncPlan(input: {
       diagnosis = "有缺集待补";
       advice =
         quark?.note ??
-        `缺已播 ${missingCount} 集（${item.missingAired.slice(0, 6).join("、")}${missingCount > 6 ? "…" : ""}）`;
+        `缺已播 ${missingCount} 集（${effectiveMissingAired.slice(0, 6).join("、")}${missingCount > 6 ? "…" : ""}）`;
     } else if (quark?.needsRenameOrSubtitleFix) {
       diagnosis = "待改名/挂字幕";
       advice = quark?.note ?? "视频文件或分离外挂字幕需按规范同名化";
@@ -200,7 +222,7 @@ export function buildNotionTriSyncPlan(input: {
       年份: item.year,
       季号: item.seasonNumber,
       巡影状态: statusLabel,
-      已获集数: item.obtainedCount,
+      已获集数: effectiveObtainedCount,
       总集数: item.totalEpisodes,
       缺集数: missingCount,
       夸克目录: quark?.path ?? "未建目录",

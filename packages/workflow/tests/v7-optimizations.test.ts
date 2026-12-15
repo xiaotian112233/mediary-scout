@@ -6,6 +6,8 @@ import {
   reconcileDiskEpisodesWithMissing,
   trimMessagesToTokenBudget,
 } from "../dist/acquisition-v2/v7-optimizations.js";
+import { gradeCandidates } from "../dist/acquisition-v2/candidate-grader.js";
+import { buildNotionTriSyncPlan } from "../dist/acquisition-v2/notion-tri-sync.js";
 
 describe("v7-optimizations", () => {
   it("promotes exact bare-title shares after 3 consecutive dead links", () => {
@@ -51,5 +53,51 @@ describe("v7-optimizations", () => {
     assert.equal(trimmed[0]?.content, "HEAD");
     assert.equal(trimmed[trimmed.length - 1]?.content, "LAST");
     assert.equal(trimmed.length, 2);
+  });
+
+  it("gradeCandidates promotes bare-title share after 3 dead links", () => {
+    const res = gradeCandidates(
+      [
+        { id: "c1", title: "仙逆 4K 高码 全集" },
+        { id: "c2", title: "仙逆" },
+      ],
+      {
+        title: "仙逆",
+        aliases: [],
+        seasons: [1],
+        isChineseNative: true,
+        consecutiveDeadLinks: 3,
+      },
+    );
+    assert.equal(res.ranked[0]?.id, "c2");
+  });
+
+  it("buildNotionTriSyncPlan reconciles diskFilenames with missingAired", () => {
+    const plan = buildNotionTriSyncPlan({
+      mediaryItems: [
+        {
+          title: "仙逆",
+          tmdbId: 223911,
+          type: "anime",
+          year: 2023,
+          seasonNumber: 1,
+          status: "active",
+          totalEpisodes: 200,
+          obtainedCount: 136,
+          missingAired: ["S01E129", "S01E130"],
+        },
+      ],
+      quarkObservations: [
+        {
+          tmdbId: 223911,
+          seasonNumber: 1,
+          path: "/Mediary Scout/Anime/仙逆 (2023) {tmdb-223911}/Season 01",
+          diskFilenames: ["仙逆.S01E130.mkv"],
+        },
+      ],
+    });
+    assert.equal(plan.actions.length, 1);
+    assert.equal(plan.actions[0]?.properties["已获集数"], 137);
+    assert.equal(plan.actions[0]?.properties["缺集数"], 1);
   });
 });
