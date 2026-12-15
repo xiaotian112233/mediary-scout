@@ -10,6 +10,7 @@ import {
   getSelectionPreference,
   getPreferredLanguage,
   getDailySweepTime,
+  getDailySweepTimes,
   getProwlarrConfig,
   LLM_BASE_URL_SETTING_KEY,
   LLM_API_KEY_SETTING_KEY,
@@ -61,12 +62,13 @@ export function isMaskedPlaceholder(value: string): boolean {
 export async function readAgentConfig(accountId: string): Promise<AgentConfigView> {
   const settings = getAccountScopedSettings(accountId);
   const repository = getWorkflowRepository();
-  const [llm, quality, selectionPreference, language, sweepTime, prowlarr, storageRows] = await Promise.all([
+  const [llm, quality, selectionPreference, language, sweepTime, sweepTimes, prowlarr, storageRows] = await Promise.all([
     getLlmConfig(settings),
     getQualityPreference(settings),
     getSelectionPreference(settings),
     getPreferredLanguage(settings),
     getDailySweepTime(repository),
+    getDailySweepTimes(repository),
     getProwlarrConfig(settings),
     repository.listConnectedStorages(accountId),
   ]);
@@ -94,7 +96,7 @@ export async function readAgentConfig(accountId: string): Promise<AgentConfigVie
     selectionPreference,
     preferredLanguage: language,
     dailySweepTime: sweepTime,
-    dailySweepTimes: sweepTime.split(',').map((s) => s.trim()).filter(Boolean),
+    dailySweepTimes: sweepTimes,
     pansouBaseUrl: pansou,
     prowlarr: prowlarr.baseURL
       ? { baseURL: prowlarr.baseURL, apiKey: maskSecret(prowlarr.apiKey) }
