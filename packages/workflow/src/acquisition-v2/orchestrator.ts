@@ -414,6 +414,9 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     ...(effectiveMovieDir === undefined
       ? {}
       : { targetMovieDirectoryId: effectiveMovieDir }),
+    ...(request.target.kind === "movie" && request.target.releaseDate !== undefined
+      ? { movieReleaseDate: request.target.releaseDate }
+      : {}),
     need,
     // The agent's search keywords must reference the title — reject genre/year-only
     // fallbacks ("2026 电影") at the tool boundary so they never burn a search.

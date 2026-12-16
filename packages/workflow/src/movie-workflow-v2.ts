@@ -127,6 +127,7 @@ export async function runMovieAcquisitionV2(
       year: request.title.year ?? 0,
       qualityPreference: "4K",
       tmdbId: request.title.tmdbId,
+      ...(request.title.releaseDate !== undefined ? { releaseDate: request.title.releaseDate } : {}),
     },
     stagingDirectoryId: movieDirectoryId,
     targetMovieDirectoryId: movieDirectoryId,

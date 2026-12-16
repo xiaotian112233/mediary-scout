@@ -12,7 +12,7 @@ import { normalizeSeasonNames, inferSeasonFileEpisodeCode } from "./season-names
 import { dedupeSeasonFiles } from "./episode-dedupe.js";
 import { isSystemicTransferBlockMessage } from "./transfer-block.js";
 import { animeSearchTabooWarnings, type SearchProfile } from "./search-profile.js";
-import type { AuditEvent } from "../domain.js";
+import { isPrematureDiscRelease, movieDaysSinceRelease, MOVIE_DISC_MIN_DAYS, type AuditEvent } from "../domain.js";
 import { isMergedSourceEvidenceUsable, type MergedSourceHealth } from "../resource-source-health.js";
 import { JEV_UNCERTAIN_LEGEND, jevAllDroppedWarning, jevUncertaintyFlag } from "../jev-judge.js";
 import {
@@ -275,6 +275,9 @@ export interface TaskSandboxOptions {
    *  seasons, so its moveToSeason omits `season`. TV tasks NEVER use this — even a
    *  single-season TV task uses targetSeasonDirectoryIds so the season stays known. */
   targetMovieDirectoryId?: string;
+  /** Movie release date (YYYY-MM-DD) for premature disc/bait guard. */
+  movieReleaseDate?: string | null;
+  now?: () => string;
   /** Coverage need: the missing episode codes — which MAY span multiple seasons,
    *  e.g. ["S01E13","S04E07"] — or ["MOVIE"]. Coverage is met when every token
    *  has a markObtained-confirmed entry. Drives the §3 "no more side effects once
@@ -436,6 +439,8 @@ export class TaskSandbox {
   private readonly seasonDirs: Map<number, string>;
   /** A movie task's one target directory (movies have no seasons). */
   private readonly movieDir: string | undefined;
+  private readonly movieReleaseDate: string | null;
+  private readonly now: () => string;
   private readonly need: string[];
   private readonly titleTerms: readonly string[];
   private readonly subtitleFallback: boolean;
@@ -547,6 +552,8 @@ export class TaskSandbox {
       Object.entries(options.targetSeasonDirectoryIds ?? {}).map(([season, id]) => [Number(season), id]),
     );
     this.movieDir = options.targetMovieDirectoryId;
+    this.movieReleaseDate = options.movieReleaseDate ?? null;
+    this.now = options.now ?? (() => new Date().toISOString());
     this.need = [...(options.need ?? [])];
     this.titleTerms = options.titleTerms ?? [];
     this.subtitleProvider = options.subtitleProvider;
@@ -1053,6 +1060,15 @@ export class TaskSandbox {
         `SANDBOX_CANDIDATE_REJECTED: ${input.candidateId} is a copy of a resource the user rejected — pick a different one`,
       );
     }
+    if (
+      this.movieDir !== undefined &&
+      this.movieReleaseDate &&
+      isPrematureDiscRelease({ name: candidate.title, releaseDate: this.movieReleaseDate, now: this.now() })
+    ) {
+      throw new Error(
+        `SANDBOX_PREMATURE_DISC_FAKE: ${input.candidateId} (${candidate.title}) claims Blu-ray/REMUX within ${MOVIE_DISC_MIN_DAYS} days of release (${this.movieReleaseDate}) — physically impossible, likely renamed older film`,
+      );
+    }
     const held = this.reserveLink(input.candidateId);
     if (held) throw new Error(this.sameLinkError(input.candidateId, held));
     this.transferAttempted = true;
@@ -1421,7 +1437,27 @@ export class TaskSandbox {
     for (const fileId of deleted) {
       this.unmovedFileIds.delete(fileId);
     }
+    await this.pruneEmptySubdirectories(directoryId);
     return { deleted, directory: await this.listTreeOf(directoryId) };
+  }
+
+  private async pruneEmptySubdirectories(directoryId: string): Promise<void> {
+    if (!this.storage) return;
+    if (typeof this.storage.listSubdirectories !== "function" || typeof this.storage.removeDirectory !== "function") {
+      return;
+    }
+    try {
+      const remaining = await this.listTreeOf(directoryId);
+      const subs = await this.storage.listSubdirectories({ directoryId });
+      for (const sub of subs) {
+        if (sub.path.includes("/")) continue;
+        const prefix = `${sub.path}/`;
+        if (remaining.some((file) => file.path.startsWith(prefix))) continue;
+        await this.storage.removeDirectory({ directoryId: sub.id });
+      }
+    } catch {
+      // Best-effort cleanup of empty wrapper folders; never mask the caller's result.
+    }
   }
 
   /** The agent called discardStaging and it returned. */
@@ -1472,7 +1508,41 @@ export class TaskSandbox {
     const seasonDirCache = new Map<number, Set<string>>();
     for (const code of input.codes) {
       if (this.seasonDirs.size === 0) {
-        // 电影任务无季目录/集号,按原样放行。
+        if (this.movieDir !== undefined && this.movieReleaseDate) {
+          const nowIso = this.now();
+          const days = movieDaysSinceRelease(this.movieReleaseDate, nowIso);
+          if (days !== null && days < 0) {
+            rejected.push({
+              code,
+              reason: `PREMATURE_UNRELEASED: 影片上映日期为 ${this.movieReleaseDate}（尚未上映），禁止标记入库`,
+            });
+            continue;
+          }
+          if (days !== null && days < MOVIE_DISC_MIN_DAYS) {
+            try {
+              const tree = await this.listTreeOf(this.movieDir);
+              const fakeDisc = tree.find(
+                (file) =>
+                  file.isVideo &&
+                  !this.protectedFiles.has(file.id) &&
+                  isPrematureDiscRelease({
+                    name: file.path.split("/").pop() ?? file.path,
+                    releaseDate: this.movieReleaseDate,
+                    now: nowIso,
+                  }),
+              );
+              if (fakeDisc) {
+                rejected.push({
+                  code,
+                  reason: `PREMATURE_DISC_FAKE: 影片上映仅 ${days} 天（${this.movieReleaseDate}），物理上不可能存在蓝光/REMUX原盘，落盘文件「${fakeDisc.path}」疑似改名假资源，请立即 deleteFiles 删除后另寻资源或 reportNoCoverage`,
+                });
+                continue;
+              }
+            } catch {
+              // 列目录失败不因存储抖动误杀
+            }
+          }
+        }
         this.obtainedCodes.add(code);
         confirmed.push(code);
         continue;
@@ -1767,6 +1837,9 @@ export class TaskSandbox {
       throw new Error(
         `SANDBOX_SOURCE_UNHEALTHY: 搜索源「${sources}」本次全程故障(${statuses}),你手上这 ${snapshots.length} 份快照没有一份是有效证据。「没有资源」这个结论不被这份证据支持,已拒绝上报——不要再改措辞重试。请直接结束本次任务并如实说明是搜索源故障(不是这部片子没有资源):本轮按「搜索源不可用」收尾,资源留待源恢复后重试。`,
       );
+    }
+    if (this.movieDir !== undefined) {
+      await this.pruneEmptySubdirectories(this.movieDir);
     }
     this.auditEvents.push({
       type: "no_coverage_reported",
@@ -2512,7 +2585,13 @@ export class TaskSandbox {
       const driveSuffix = labelText ? ` · ${labelText}` : "";
       const posted = candidate.postedAt ? ` · 发布 ${candidate.postedAt}` : "";
       const history = candidate.linkHistory ? ` · ${candidate.linkHistory}` : "";
-      document += `[${candidate.id}] ${candidate.title}${driveSuffix}${posted}${history}\n`;
+      const prematureWarn =
+        this.movieDir !== undefined &&
+        this.movieReleaseDate &&
+        isPrematureDiscRelease({ name: candidate.title, releaseDate: this.movieReleaseDate, now: this.now() })
+          ? " · [⚠️ 上映不足30天不可能有蓝光/REMUX，疑似假资源]"
+          : "";
+      document += `[${candidate.id}] ${candidate.title}${driveSuffix}${posted}${history}${prematureWarn}\n`;
     }
 
     if (remaining > 0) {

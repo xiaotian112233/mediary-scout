@@ -406,6 +406,31 @@ export function isMovieUnreleased(releaseDate: string | null | undefined, now: s
   return release > today;
 }
 
+export const MOVIE_DISC_MIN_DAYS = 30;
+const RE_IMPOSSIBLE_PREMATURE_DISC =
+  /(?:^|[^a-z0-9])(remux|bluray|blu-ray|bdrip|bdmv|bd25|bd50)(?:[^a-z0-9]|$)|蓝光原盘|蓝光压制|蓝光/i;
+
+export function movieDaysSinceRelease(
+  releaseDate: string | null | undefined,
+  now: string,
+): number | null {
+  if (!releaseDate) return null;
+  const rel = Date.parse(`${releaseDate.slice(0, 10)}T00:00:00Z`);
+  const cur = Date.parse(`${now.slice(0, 10)}T00:00:00Z`);
+  if (!Number.isFinite(rel) || !Number.isFinite(cur)) return null;
+  return Math.floor((cur - rel) / 86_400_000);
+}
+
+export function isPrematureDiscRelease(input: {
+  name: string;
+  releaseDate: string | null | undefined;
+  now: string;
+}): boolean {
+  const days = movieDaysSinceRelease(input.releaseDate, input.now);
+  if (days === null || days >= MOVIE_DISC_MIN_DAYS) return false;
+  return RE_IMPOSSIBLE_PREMATURE_DISC.test(input.name);
+}
+
 export function movieAnchorSeason(input: {
   titleId: string;
   qualityPreference: string;

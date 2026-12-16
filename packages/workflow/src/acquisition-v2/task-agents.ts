@@ -8,6 +8,7 @@ import { stripMemoryFence, type AgentMemory } from "../agent-memory.js";
 import { LINK_HISTORY_PROMPT } from "./link-history.js";
 import { hasUserRequests, userRequestBlock, type UserRequestPromptInput } from "./user-request-block.js";
 import { buildSelectionPreferenceBlock } from "../selection-preference.js";
+import { movieDaysSinceRelease } from "../domain.js";
 
 export { userRequestBlock, type UserRequestPromptInput } from "./user-request-block.js";
 
@@ -95,6 +96,8 @@ function movieLoopEnds(options: Pick<TaskAgentPromptOptions, "userRequests">): {
 export interface TaskAgentPromptOptions {
   /** The user's preferred subtitle language (e.g. "中文"), standing context. */
   preferredLanguage?: string;
+  /** Movie release date (YYYY-MM-DD) for premature disc/bait guard. */
+  releaseDate?: string | null;
   /** This title's per-media-type keyword recipe (from searchProfile/getSearchRecipe). */
   searchHints?: string;
   /** Rendered quality-preference guidance (召回后选片优先级, from getQualityGuidance);
@@ -369,6 +372,21 @@ ${fanSeasonBlock(options)}
 ${tvLoopGuidance(options)}`;
 }
 
+function movieReleaseWindowBlock(options: TaskAgentPromptOptions): string {
+  if (!options.releaseDate) return "";
+  const days = movieDaysSinceRelease(options.releaseDate, new Date().toISOString());
+  if (days === null) return "";
+  if (days < 0) {
+    return `\nRELEASE WINDOW GUARD: This movie's release date is ${options.releaseDate} (UNRELEASED, ${Math.abs(days)} day(s) in the future). Do NOT transfer or mark any resource obtained — report no coverage.\n`;
+  }
+  if (days < 30) {
+    return `\nRELEASE WINDOW GUARD: This movie released on ${options.releaseDate} (${days} day(s) ago).
+- HARD RULE: A Blu-ray / REMUX / BDRip / 蓝光原盘 disc CANNOT physically exist within 30 days of theatrical release. Any candidate or landed file claiming REMUX/BluRay/BDRip/蓝光原盘 is 100% a renamed older movie (fake bait) — NEVER transfer or mark it obtained.
+- If released < 14 days ago, be extremely skeptical of 2160p/4K/WEB-DL claims or series collection packs unless clearly a simultaneous streaming release; when in doubt, call reportNoCoverage instead of landing a fake.\n`;
+  }
+  return "";
+}
+
 export function buildMovieSystemPrompt(options: TaskAgentPromptOptions): string {
   const loopEnds = movieLoopEnds(options);
   return `${SANDBOX_BOUNDARY}
@@ -388,7 +406,7 @@ ${transferModelLine(options)}
 ${searchHintsBlock(options)}
 ${qualityGuidanceBlock(options)}
 ${buildSelectionPreferenceBlock(options.selectionPreference)}
-${movieWebBlock(options)}
+${movieReleaseWindowBlock(options)}${movieWebBlock(options)}
 Your loop (you drive it; the system only orchestrates the tool calls). A MOVIE is simple — there is NO season distribution and NO separate staging to discard (the film lands in the movie directory and flattenMovie cleans the wrapper in place). At EVERY decision point lay out Evidence → Facts → Decision (read your skill's "protocol" section); once a transfer has LANDED, do NOT keep searching/transferring — verify and finish.
 ${loopEnds.first}1. searchResources — bare title first; re-keyword (add the original/English name or "全集") only if weak. Stop the moment you can identify the one correct film.
 2. Decide the ONE correct film (right title AND year, not a remake / same-IP other film / a same-keyword different work) and RANK its candidate links best-first.
@@ -431,6 +449,8 @@ export interface MovieTarget {
   qualityPreference: string;
   /** TMDB id — keys this work's agent memory (absent = no title memory). */
   tmdbId?: number;
+  /** TMDB release date (YYYY-MM-DD). */
+  releaseDate?: string | null;
 }
 
 export interface RunTvAnimeRequest extends TaskAgentPromptOptions {
@@ -510,7 +530,7 @@ Find the one correct film, transfer it, keep the directory clean, mark it presen
   return runAcquisitionAgent({
     sandbox,
     model,
-    system: buildMovieSystemPrompt(promptOptions),
+    system: buildMovieSystemPrompt({ ...promptOptions, ...(target.releaseDate !== undefined ? { releaseDate: target.releaseDate } : {}) }),
     prompt,
     movie: true,
     ...(promptOptions.storageProvider === undefined ? {} : { storageProvider: promptOptions.storageProvider }),
