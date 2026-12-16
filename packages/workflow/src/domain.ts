@@ -407,6 +407,8 @@ export function isMovieUnreleased(releaseDate: string | null | undefined, now: s
 }
 
 export const MOVIE_DISC_MIN_DAYS = 30;
+export const MOVIE_SUBTITLE_FALLBACK_MIN_DAYS = 14;
+export const MOVIE_PATROL_DELAY_DAYS = 14;
 const RE_IMPOSSIBLE_PREMATURE_DISC =
   /(?:^|[^a-z0-9])(remux|bluray|blu-ray|bdrip|bdmv|bd25|bd50)(?:[^a-z0-9]|$)|蓝光原盘|蓝光压制|蓝光/i;
 

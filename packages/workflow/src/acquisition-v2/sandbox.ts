@@ -12,7 +12,7 @@ import { normalizeSeasonNames, inferSeasonFileEpisodeCode } from "./season-names
 import { dedupeSeasonFiles } from "./episode-dedupe.js";
 import { isSystemicTransferBlockMessage } from "./transfer-block.js";
 import { animeSearchTabooWarnings, type SearchProfile } from "./search-profile.js";
-import { isPrematureDiscRelease, movieDaysSinceRelease, MOVIE_DISC_MIN_DAYS, type AuditEvent } from "../domain.js";
+import { isPrematureDiscRelease, movieDaysSinceRelease, MOVIE_DISC_MIN_DAYS, MOVIE_SUBTITLE_FALLBACK_MIN_DAYS, type AuditEvent } from "../domain.js";
 import { isMergedSourceEvidenceUsable, type MergedSourceHealth } from "../resource-source-health.js";
 import { JEV_UNCERTAIN_LEGEND, jevAllDroppedWarning, jevUncertaintyFlag } from "../jev-judge.js";
 import {
@@ -1515,6 +1515,13 @@ export class TaskSandbox {
             rejected.push({
               code,
               reason: `PREMATURE_UNRELEASED: 影片上映日期为 ${this.movieReleaseDate}（尚未上映），禁止标记入库`,
+            });
+            continue;
+          }
+          if (days !== null && days < MOVIE_SUBTITLE_FALLBACK_MIN_DAYS && (input.subtitleFallback === true || this.subtitleFallbackUsed)) {
+            rejected.push({
+              code,
+              reason: `PREMATURE_NO_SUBTITLE_FALLBACK: 影片上映仅 ${days} 天（${this.movieReleaseDate}），禁止无中字兜底入库，请 deleteFiles 删除后等待正式版或 reportNoCoverage`,
             });
             continue;
           }

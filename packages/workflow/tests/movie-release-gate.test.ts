@@ -114,4 +114,24 @@ describe("TaskSandbox movie release-window guard & empty-folder pruning", () => 
     await sandbox.deleteFiles({ directory: "staging", fileIds: ["f_wrap"] });
     expect(removedDirs).toContain("d_wrap");
   });
+
+  it("rejects markObtained when subtitleFallback is used within 14 days of release", async () => {
+    const sandbox = new TaskSandbox({
+      provider: { search: async () => ({ id: "s1", keyword: "x", candidates: [], provider: "fake", createdAt: "2026-12-16T00:00:00Z" }) },
+      storage: {
+        listTree: async () => [
+          { id: "f1", path: "复仇者联盟5 (2026) 2160p WEB-DL.mkv", sizeBytes: 15_000_000_000, isVideo: true, isSubtitle: false },
+        ],
+      } as never,
+      stagingDirectoryId: "dir_movie",
+      targetMovieDirectoryId: "dir_movie",
+      need: ["MOVIE"],
+      movieReleaseDate: "2026-12-16",
+      now: () => "2026-12-20T00:00:00.000Z",
+    });
+
+    const res = await sandbox.markObtained({ codes: ["MOVIE"], subtitleFallback: true });
+    expect(res.confirmed).toEqual([]);
+    expect(res.rejected?.[0]?.reason).toContain("PREMATURE_NO_SUBTITLE_FALLBACK");
+  });
 });

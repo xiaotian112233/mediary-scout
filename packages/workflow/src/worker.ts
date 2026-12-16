@@ -35,7 +35,7 @@ import {
 import { isFreeLlmPreset } from "./agent-model.js";
 import type { TitleResearchOptions } from "./acquisition-v2/title-research.js";
 import { formatReportPushText } from "./notification-report.js";
-import { isMovieUnreleased } from "./domain.js";
+import { isMovieUnreleased, movieDaysSinceRelease, MOVIE_PATROL_DELAY_DAYS } from "./domain.js";
 import {
   runMovieAcquisitionV2AndPersist,
   runSeriesInitializationV2AndPersist,
@@ -1074,6 +1074,10 @@ async function patrolMovie(args: {
   // future stays reserved — the agent must NOT run before release. Once the date
   // arrives this gate opens and the patrol collects it (点预定 → 上映后自然收).
   if (isMovieUnreleased(state.title.releaseDate, now())) {
+    return null;
+  }
+  const daysSinceRelease = movieDaysSinceRelease(state.title.releaseDate, now());
+  if (daysSinceRelease !== null && daysSinceRelease < MOVIE_PATROL_DELAY_DAYS) {
     return null;
   }
 
