@@ -43,6 +43,7 @@ import {
   runType3MonitoringV2AndPersist,
 } from "./runner-v2.js";
 import { syncSeasonAgainstMetadata } from "./season-sync.js";
+import { shouldRunTitlePatrolOnDay } from "./acquisition-v2/v6-optimizations.js";
 import { isBrandStorageAuthError } from "./storage-auth-error.js";
 import { userMessageDrive, type UserMessageScope } from "./user-requests.js";
 // Circular with replace-request.ts (it uses this module's claim helpers); both sides
@@ -794,6 +795,37 @@ async function patrolTrackedState(args: {
     }
 
     if (state.season.status !== "active" || state.episodes.length === 0) {
+      return null;
+    }
+
+    // Weekday patrol gating (v6-optimizations): skip already-caught-up titles on
+    // non-release days when release weekdays are known from episode airDate records.
+    // Titles with missing aired episodes or unknown airDate schedules always run.
+    const missingAiredCount = state.episodes.filter(
+      (ep) => ep.airStatus === "aired" && !ep.obtained,
+    ).length;
+    const releaseWeekdays = [
+      ...new Set(
+        state.episodes
+          .map((ep) => ep.airDate)
+          .filter((d): d is string => typeof d === "string" && d.length >= 10)
+          .map((d) => Date.parse(`${d.slice(0, 10)}T00:00:00Z`))
+          .filter((ms) => Number.isFinite(ms))
+          .map((ms) => new Date(ms).getUTCDay()),
+      ),
+    ];
+    const nowUtcMs = Date.parse(now());
+    // Align weekday with Beijing time (UTC+8), matching dailySweepTimes.
+    const beijingWeekday = Number.isFinite(nowUtcMs)
+      ? new Date(nowUtcMs + 8 * 60 * 60 * 1000).getUTCDay()
+      : new Date().getUTCDay();
+    if (
+      !shouldRunTitlePatrolOnDay({
+        weekday: beijingWeekday,
+        releaseWeekdays,
+        missingAiredCount,
+      })
+    ) {
       return null;
     }
 

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { resourceLinkKey } from "./acquisition-v2/resource-link.js";
+import { SearchSourceCircuitBreaker } from "./acquisition-v2/v6-optimizations.js";
 import type { ResourceCandidate, ResourceSnapshot } from "./domain.js";
 import type { ResourceProvider } from "./ports.js";
 import {
@@ -13,6 +14,8 @@ export interface CompositeResourceProviderOptions {
   providers: Array<{ name: string; provider: ResourceProvider }>;
   /** 备胎源名称:仅当所有主源都失败或零候选时,才纳入这些源的候选。 */
   fallbackNames?: string[];
+  /** 可选搜索源熔断器;传 null 显式禁用。默认连续失败 3 次冷却 15 分钟。 */
+  circuitBreaker?: SearchSourceCircuitBreaker | null;
   now?: () => string;
 }
 
@@ -21,17 +24,42 @@ const BTIH_RE = /urn:btih:([0-9a-z]+)/i;
 export class CompositeResourceProvider implements ResourceProvider {
   private readonly providers: Array<{ name: string; provider: ResourceProvider }>;
   private readonly fallbackNames: Set<string>;
+  private readonly circuitBreaker: SearchSourceCircuitBreaker | null;
   private readonly now: () => string;
 
   constructor(options: CompositeResourceProviderOptions) {
     this.providers = options.providers;
     this.fallbackNames = new Set(options.fallbackNames ?? []);
+    this.circuitBreaker =
+      options.circuitBreaker === null
+        ? null
+        : (options.circuitBreaker ??
+          new SearchSourceCircuitBreaker({ failureThreshold: 3, cooldownMs: 15 * 60 * 1000 }));
     this.now = options.now ?? (() => new Date().toISOString());
   }
 
   async search(input: { keyword: string; workflowRunId?: string }): Promise<ResourceSnapshot> {
+    const nowMs = Date.parse(this.now()) || Date.now();
+    // Fail-open guard: if every primary source is tripped open at once, query them
+    // anyway so a transient blip never permanently mutes all search sources.
+    const primaryEntries = this.providers.filter((entry) => !this.fallbackNames.has(entry.name));
+    const allPrimaryOpen =
+      this.circuitBreaker !== null &&
+      primaryEntries.length > 0 &&
+      primaryEntries.every((entry) => !this.circuitBreaker!.canQuery(entry.name, nowMs));
+
+    const queryMask = this.providers.map((entry) => {
+      if (this.circuitBreaker === null) return true;
+      if (!this.fallbackNames.has(entry.name) && allPrimaryOpen) return true;
+      return this.circuitBreaker.canQuery(entry.name, nowMs);
+    });
+
     const settled = await Promise.allSettled(
-      this.providers.map((entry) => entry.provider.search(input)),
+      this.providers.map((entry, idx) =>
+        queryMask[idx]
+          ? entry.provider.search(input)
+          : Promise.reject(new Error(`circuit_breaker_open:${entry.name}`)),
+      ),
     );
 
     const merged: ResourceCandidate[] = [];
@@ -47,17 +75,22 @@ export class CompositeResourceProvider implements ResourceProvider {
     for (const [index, result] of settled.entries()) {
       const name = this.providers[index]!.name;
       if (result.status !== "fulfilled") {
-        // 以前这里直接 continue,失败就此消失 —— 部分搜索看起来和完整搜索一样。
-        // 用 classifySourceFailure 而非硬编码 unreachable:成员抛的可能是
-        // PanSouProtocolError(地址指向了别的服务),那与「源挂了」要给用户不同
-        // 的处置建议,不能在这一层就压平。
+        if (queryMask[index]) {
+          this.circuitBreaker?.recordFailure(name, nowMs);
+        }
         healths.push({ status: classifySourceFailure(result.reason), source: name });
         continue;
       }
       // 成员可能不抛错而是自报不健康(PanSou 就是这样),所以要读字段而不是
       // 只看 Promise 状态。缺字段的老 provider 视为 healthy(向后兼容)。
       const own = result.value.sourceHealth;
-      healths.push({ status: memberStatus(own?.status), source: name });
+      const status = memberStatus(own?.status);
+      if (status === "healthy") {
+        this.circuitBreaker?.recordSuccess(name);
+      } else if (status === "unreachable" || status === "protocol_error") {
+        this.circuitBreaker?.recordFailure(name, nowMs);
+      }
+      healths.push({ status, source: name });
       sourceSnapshotIds.push(result.value.id);
       if (this.fallbackNames.has(name) && primaryHasCandidates) continue;
       for (const candidate of result.value.candidates) {
