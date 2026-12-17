@@ -106,7 +106,7 @@ describe("candidate-grader & dead-links & composite-provider fixes", () => {
         { id: "c1", title: "1917 (2019) 2160p DV REMUX TrueHD Atmos 中字" },
         { id: "c2", title: "1917 (2019) 720p HDCAM 抢先版" },
       ],
-      { title: "1917", mediaType: "movie", year: 2019, aliases: [] },
+      { title: "1917", mediaKind: "movie", seasons: [], year: 2019, aliases: [] },
     );
     expect(graded.ranked[0]?.id).toBe("c1");
   });
