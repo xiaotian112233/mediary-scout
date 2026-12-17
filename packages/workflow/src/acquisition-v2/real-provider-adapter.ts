@@ -76,8 +76,41 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
     return [...this.observedSnapshots.values()];
   }
 
+  private buildFallbackKeywords(primary: string): string[] {
+    if (!this.gradingContext) return [];
+    const seen = new Set<string>([primary.trim().toLowerCase()]);
+    const out: string[] = [];
+    const add = (kw: string) => {
+      const cleaned = kw.trim();
+      const key = cleaned.toLowerCase();
+      if (cleaned.length < 2 || seen.has(key)) return;
+      seen.add(key);
+      out.push(cleaned);
+    };
+    const stripped = primary
+      .replace(/\s*(?:第\s*[一二三四五六七八九十\d]+\s*季|season\s*\d+|s\d{1,2})\b/gi, "")
+      .trim();
+    if (stripped && stripped !== primary.trim()) add(stripped);
+    for (const alias of this.gradingContext.aliases) {
+      add(alias);
+      if (out.length >= 2) break;
+    }
+    return out.slice(0, 2);
+  }
+
   async search(keyword: string): Promise<ResourceSnapshotV2> {
-    const snapshot = await this.provider.search({ keyword, workflowRunId: this.workflowRunId });
+    let snapshot = await this.provider.search({ keyword, workflowRunId: this.workflowRunId });
+    // Quota-safe deterministic fallback: only when primary returns zero candidates,
+    // try up to 2 deduplicated fallback keywords (season-stripped or alias) and stop early.
+    if (snapshot.candidates.length === 0) {
+      for (const fallbackKw of this.buildFallbackKeywords(keyword)) {
+        const alt = await this.provider.search({ keyword: fallbackKw, workflowRunId: this.workflowRunId });
+        if (alt.candidates.length > 0) {
+          snapshot = alt;
+          break;
+        }
+      }
+    }
     // A dead-link read error fails the search. Filtering nothing instead would show
     // every link already proven dead — and let the agent transfer it again. Only the
     // rejected list below fails open (best effort by design).

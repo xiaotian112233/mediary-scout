@@ -87,6 +87,12 @@ export interface GradingContext {
   releaseYear?: number;
   /** Consecutive dead-link failures seen so far; >= 3 promotes exact bare-title shares. */
   consecutiveDeadLinks?: number;
+  /** Optional missing episode numbers (e.g. [7, 8, 9]) for coverage ranking bonus. */
+  missingEpisodes?: number[];
+  /** Optional extra masked-alias mappings merged on top of MASKED_ALIAS_MAP. */
+  customAliasMap?: Record<string, string>;
+  /** Optional blocked keywords that downgrade matching candidates to D. */
+  blockedKeywords?: string[];
 }
 
 export interface GradingResult {
@@ -250,11 +256,97 @@ const MASKED_ALIAS_MAP: Record<string, string> = {
 /** 别名扩展：把目标别名里的和谐名按上表还原成真实片名，追加进待匹配词表。
  *  原别名保留（它本身可能已是标准匹配词），同时补上还原名，使「别名是和谐名、
  *  候选标题是真名」和「别名是真名、候选标题是和谐名」两个方向都能命中。 */
-function expandAliases(aliases: readonly string[]): string[] {
+export interface EpisodeRange {
+  start: number;
+  end: number;
+  isComplete?: boolean;
+  isOngoing?: boolean;
+}
+
+/** Parse common Chinese/netdisk episode range markers for coverage ranking. */
+export function parseEpisodeRange(title: string): EpisodeRange | null {
+  const sxxRange = /[Ss]\d{1,2}[Ee](\d{1,4})\s*[-–~至]\s*(?:[Ss]\d{1,2})?[Ee]?(\d{1,4})/i.exec(title);
+  if (sxxRange?.[1] && sxxRange[2]) {
+    const a = Number(sxxRange[1]);
+    const b = Number(sxxRange[2]);
+    if (a >= 1 && b >= a) return { start: a, end: b };
+  }
+  const epRange = /\b(?:EP|E)(\d{1,4})\s*[-–~]\s*(?:EP|E)?(\d{1,4})\b/i.exec(title);
+  if (epRange?.[1] && epRange[2]) {
+    const a = Number(epRange[1]);
+    const b = Number(epRange[2]);
+    if (a >= 1 && b >= a) return { start: a, end: b };
+  }
+  const cnRange = /第?\s*(\d{1,4})\s*[-–~至到]\s*(\d{1,4})\s*(?:集|话|期)/.exec(title);
+  if (cnRange?.[1] && cnRange[2]) {
+    const a = Number(cnRange[1]);
+    const b = Number(cnRange[2]);
+    if (a >= 1 && b >= a && b <= 2000) return { start: a, end: b };
+  }
+  const ongoing = /(?:更新至|更至|更新到)\s*第?\s*(\d{1,4})\s*(?:集|话|期)?/.exec(title);
+  if (ongoing?.[1]) {
+    const n = Number(ongoing[1]);
+    if (n >= 1 && n <= 2000) return { start: 1, end: n, isOngoing: true };
+  }
+  const complete = /全\s*(\d{1,4})\s*(?:集|话|期)/.exec(title);
+  if (complete?.[1]) {
+    const n = Number(complete[1]);
+    if (n >= 1 && n <= 2000) return { start: 1, end: n, isComplete: true };
+  }
+  return null;
+}
+
+function readEnvCustomAliases(): Record<string, string> {
+  const raw = process.env.MEDIARY_CUSTOM_ALIASES;
+  if (!raw || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "string" && k.trim() && v.trim()) {
+        out[normalizeForTitleMatch(k)] = v.trim();
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function readEnvBlockedKeywords(): string[] {
+  const raw = process.env.MEDIARY_BLOCKED_KEYWORDS;
+  if (!raw || !raw.trim()) return [];
+  return raw.split(",").map((s) => s.trim()).filter(Boolean);
+}
+
+function coverageBonus(title: string, missingEpisodes?: readonly number[]): number {
+  if (!missingEpisodes || missingEpisodes.length === 0) return 0;
+  const range = parseEpisodeRange(title);
+  if (!range) return 0;
+  let covered = 0;
+  for (const ep of missingEpisodes) {
+    if (ep >= range.start && ep <= range.end) covered += 1;
+  }
+  if (covered === 0) return 0;
+  const ratio = covered / missingEpisodes.length;
+  return Math.min(180, Math.round(ratio * 150) + (covered === missingEpisodes.length ? 30 : 0));
+}
+
+function expandAliases(aliases: readonly string[], extraMap?: Record<string, string>): string[] {
+  const mergedMap: Record<string, string> = {
+    ...MASKED_ALIAS_MAP,
+    ...readEnvCustomAliases(),
+  };
+  if (extraMap) {
+    for (const [k, v] of Object.entries(extraMap)) {
+      if (k.trim() && v.trim()) mergedMap[normalizeForTitleMatch(k)] = v.trim();
+    }
+  }
   const expanded: string[] = [];
   for (const alias of aliases) {
     expanded.push(alias);
-    const real = MASKED_ALIAS_MAP[normalizeForTitleMatch(alias)];
+    const real = mergedMap[normalizeForTitleMatch(alias)];
     if (real !== undefined) expanded.push(real);
   }
   return expanded;
@@ -311,7 +403,7 @@ function looseTitleMatches(candidate: string, terms: readonly string[]): boolean
  *  the same normalization keywordReferencesTitle uses.
  *  在标准包含匹配之外，再叠一层和谐名宽松匹配（见上），让被改写的片名仍能命中。 */
 function titleMatches(title: string, context: GradingContext): boolean {
-  const terms = expandAliases([context.title, ...context.aliases])
+  const terms = expandAliases([context.title, ...context.aliases], context.customAliasMap)
     .map(normalizeForTitleMatch)
     .filter((term) => term.length > 0);
   if (terms.length === 0) {
@@ -359,10 +451,24 @@ export function gradeCandidate(
   const hasComplete = COMPLETE_MARKER.test(candidate.title);
   const quality = qualityInTitle(candidate.title);
 
+  // D — hits user/env blocked keyword.
+  const blockedList = [...readEnvBlockedKeywords(), ...(context.blockedKeywords ?? [])];
+  if (blockedList.length > 0) {
+    const normalizedCandidate = normalizeForTitleMatch(candidate.title);
+    const hit = blockedList.find((kw) => {
+      const nkw = normalizeForTitleMatch(kw);
+      return nkw.length > 0 && normalizedCandidate.includes(nkw);
+    });
+    if (hit) {
+      reasons.push(`命中屏蔽词:${hit}`);
+      return makeGraded(candidate, "D", reasons, hasChineseSub, seasons, quality, context.missingEpisodes);
+    }
+  }
+
   // D — does not even name the target work.
   if (!titleMatches(candidate.title, context)) {
     reasons.push("标题不匹配目标");
-    return makeGraded(candidate, "D", reasons, hasChineseSub, seasons, quality);
+    return makeGraded(candidate, "D", reasons, hasChineseSub, seasons, quality, context.missingEpisodes);
   }
 
   // Movie mode (a year is supplied): identity is title + release year, no
@@ -374,18 +480,18 @@ export function gradeCandidate(
     const year = yearInTitle(candidate.title);
     if (context.year <= 0) {
       reasons.push("标题命中，但目标年份未知（无法校验年份）");
-      return makeGraded(candidate, "B", reasons, hasChineseSub, seasons, quality);
+      return makeGraded(candidate, "B", reasons, hasChineseSub, seasons, quality, context.missingEpisodes);
     }
     if (year !== null && year !== context.year) {
       reasons.push(`年份不符:${year}(目标 ${context.year}),疑似同名异作/remake`);
-      return makeGraded(candidate, "C", reasons, hasChineseSub, seasons, quality);
+      return makeGraded(candidate, "C", reasons, hasChineseSub, seasons, quality, context.missingEpisodes);
     }
     if (year === context.year) {
       reasons.push("标题命中 + 年份一致");
-      return makeGraded(candidate, "A", reasons, hasChineseSub, seasons, quality);
+      return makeGraded(candidate, "A", reasons, hasChineseSub, seasons, quality, context.missingEpisodes);
     }
     reasons.push("标题命中，但发行名未带年份（身份存疑）");
-    return makeGraded(candidate, "B", reasons, hasChineseSub, seasons, quality);
+    return makeGraded(candidate, "B", reasons, hasChineseSub, seasons, quality, context.missingEpisodes);
   }
 
   // C — names the target but is a DIFFERENT work from the same IP (电影版/真人版/动漫版…).
@@ -393,25 +499,25 @@ export function gradeCandidate(
     const animeMatch = ANIME_WORK_MARKER.exec(candidate.title)?.[0];
     if (animeMatch) {
       reasons.push(`疑似同名异作（真人剧集目标命中动画标记：${animeMatch}）`);
-      return makeGraded(candidate, "C", reasons, hasChineseSub, seasons, quality);
+      return makeGraded(candidate, "C", reasons, hasChineseSub, seasons, quality, context.missingEpisodes);
     }
   } else if (context.mediaKind === "anime") {
     const liveMatch = LIVE_ACTION_WORK_MARKER.exec(candidate.title)?.[0];
     if (liveMatch) {
       reasons.push(`疑似同名异作（动画目标命中真人剧标记：${liveMatch}）`);
-      return makeGraded(candidate, "C", reasons, hasChineseSub, seasons, quality);
+      return makeGraded(candidate, "C", reasons, hasChineseSub, seasons, quality, context.missingEpisodes);
     }
   }
   if (DIFFERENT_WORK_MARKER.test(candidate.title)) {
     const match = DIFFERENT_WORK_MARKER.exec(candidate.title)?.[0];
     reasons.push(`疑似同名异作（${match}）`);
-    return makeGraded(candidate, "C", reasons, hasChineseSub, seasons, quality);
+    return makeGraded(candidate, "C", reasons, hasChineseSub, seasons, quality, context.missingEpisodes);
   }
   if (context.releaseYear && context.releaseYear > 0) {
     const candidateYear = yearInTitle(candidate.title);
     if (candidateYear !== null && candidateYear !== context.releaseYear) {
       reasons.push(`首播年份不符:${candidateYear}(目标 ${context.releaseYear}),疑似同名漫剧/重制版`);
-      return makeGraded(candidate, "C", reasons, hasChineseSub, seasons, quality);
+      return makeGraded(candidate, "C", reasons, hasChineseSub, seasons, quality, context.missingEpisodes);
     }
   }
 
@@ -436,7 +542,7 @@ export function gradeCandidate(
           ? `标题季范围 ${seasonRange[0]}-${seasonRange[1]}`
           : "标题季信息";
     reasons.push(`${named}，不在本任务季范围 ${context.seasons.join("/")}`);
-    return makeGraded(candidate, "C", reasons, hasChineseSub, seasons, quality);
+    return makeGraded(candidate, "C", reasons, hasChineseSub, seasons, quality, context.missingEpisodes);
   }
 
   // The title names the target work, is not a same-IP different work, and its
@@ -448,7 +554,7 @@ export function gradeCandidate(
   // evidence. This is the "唯一高分" the fast path can transfer blind.
   if (hasChineseSub && concreteCoverage) {
     reasons.push("标题命中 + 中字 OK + 集数/季数/全集证据明确");
-    return makeGraded(candidate, "A", reasons, hasChineseSub, seasons, quality);
+    return makeGraded(candidate, "A", reasons, hasChineseSub, seasons, quality, context.missingEpisodes);
   }
 
   // B — names the target but is missing a detail (no 中字 signal, or no concrete
@@ -458,7 +564,7 @@ export function gradeCandidate(
   } else {
     reasons.push("标题命中，但无中字信号（疑似生肉/纯英文 scene release）");
   }
-  return makeGraded(candidate, "B", reasons, hasChineseSub, seasons, quality);
+  return makeGraded(candidate, "B", reasons, hasChineseSub, seasons, quality, context.missingEpisodes);
 }
 
 function makeGraded(
@@ -468,12 +574,13 @@ function makeGraded(
   hasChineseSub: boolean,
   seasons: number[],
   quality: string | null,
+  missingEpisodes?: readonly number[],
 ): GradedCandidate {
   return {
     id: candidate.id,
     title: candidate.title,
     grade,
-    score: scoreFor(grade, hasChineseSub, quality, seasons, candidate.title),
+    score: scoreFor(grade, hasChineseSub, quality, seasons, candidate.title, missingEpisodes),
     reasons,
     hasChineseSub,
     seasonNumbers: seasons,
@@ -489,11 +596,13 @@ function scoreFor(
   quality: string | null,
   seasons: number[],
   title = "",
+  missingEpisodes?: readonly number[],
 ): number {
   const base = grade === "A" ? 4000 : grade === "B" ? 3000 : grade === "C" ? 2000 : 1000;
   const media = title ? parseMediaQuality(title) : null;
   const mediaBonus = media ? Math.max(-400, Math.min(450, Math.round(media.score / 10))) : quality ? 20 : 0;
-  return base + (hasChineseSub ? 120 : 0) + mediaBonus + (seasons.length > 0 ? 30 : 0);
+  const covBonus = title ? coverageBonus(title, missingEpisodes) : 0;
+  return base + (hasChineseSub ? 120 : 0) + mediaBonus + covBonus + (seasons.length > 0 ? 30 : 0);
 }
 
 const GRADE_ORDER: Record<CandidateGrade, number> = { A: 0, B: 1, C: 2, D: 3 };

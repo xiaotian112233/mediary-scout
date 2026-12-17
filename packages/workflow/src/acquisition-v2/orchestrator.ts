@@ -293,17 +293,36 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     : request.provider;
   // 机械候选评分:只给候选排相关性顺序(A/B 靠前、D 沉底),绝不删除任何候选,
   // 最终取舍仍交 LLM 仲裁。年份锚定防电影第一部冒充第二部;别名含和谐名映射。
-  const gradingYear = typeof request.target.year === "string"
+  const rawGradingYear = typeof request.target.year === "string"
     ? Number(request.target.year)
     : request.target.year;
+  const validGradingYear =
+    typeof rawGradingYear === "number" && Number.isFinite(rawGradingYear) && rawGradingYear > 0
+      ? rawGradingYear
+      : undefined;
+  const tvMissingNumbers =
+    request.target.kind === "tv"
+      ? request.target.missingEpisodes
+          .map((code) => /[Ee](\d{1,4})$/.exec(code)?.[1])
+          .filter((n): n is string => Boolean(n))
+          .map((n) => Number(n))
+          .filter((n) => Number.isFinite(n) && n >= 1)
+      : [];
   const gradingContext = {
     title: request.target.title,
     aliases: [...(request.target.aliases ?? [])],
     seasons: request.target.kind === "tv" ? [...(request.target.seasons ?? [])] : [],
     isChineseNative: /[\u4e00-\u9fa5]/.test(request.target.title),
-    ...(typeof gradingYear === "number" && Number.isFinite(gradingYear) && gradingYear > 0
-      ? { year: gradingYear }
-      : {}),
+    // CRITICAL: Only movies pass `year` (triggers movie-mode in gradeCandidate).
+    // TV/anime pass `releaseYear` + `mediaKind` so seasonMismatch, DIFFERENT_WORK_MARKER,
+    // and concreteCoverage checks remain active.
+    ...(request.target.kind === "movie"
+      ? { mediaKind: "movie" as const, ...(validGradingYear ? { year: validGradingYear } : {}) }
+      : {
+          mediaKind: "tv" as const,
+          ...(validGradingYear ? { releaseYear: validGradingYear } : {}),
+          ...(tvMissingNumbers.length > 0 ? { missingEpisodes: tvMissingNumbers } : {}),
+        }),
   };
   const provider = new RealResourceProviderV2({
     provider: searchProvider,

@@ -28,6 +28,8 @@ export interface MediaQualityProfile {
   isRevision: boolean;
   isCamOrPreRelease: boolean;
   isDiscImage: boolean;
+  isPureDv: boolean;
+  isExtraOrTrailer: boolean;
   sizeBytes: number;
   /** Composite score (higher is better). Used for sorting, dedupe, and 洗版 decisions. */
   score: number;
@@ -46,6 +48,8 @@ const RE_HDR = /(?:^|[^a-z0-9])(hdr10|hdr|hlg)(?:[^a-z0-9]|$)/i;
 // NOTE: do NOT include bare `ts`/`tc` tokens here. `.ts`/`.m2ts` are legitimate
 // video containers, and matching them would score a normal episode as a CAM
 // release (-2500) and get it deleted as a "low-quality duplicate".
+const RE_EXTRA_OR_TRAILER =
+  /(?:^|[^a-z0-9])(trailer|teaser|promo|pv|cm|ncop|nced|behind[\s._-]*the[\s._-]*scenes|making[\s._-]*of)(?:[^a-z0-9]|$)|预告片?|先导片?|花絮|幕后|特辑|宣传片|彩蛋/i;
 const RE_CAM =
   /(?:^|[^a-z0-9])(cam|camrip|hdcam|hdts|telesync|hdtc|telecine|scr|dvdscr|r5)(?:[^a-z0-9]|$)|枪版|抢先版|尝鲜版|偷拍/i;
 const RE_DISC_IMAGE = /\.(iso|img|mds|nrg)$|(?:^|[^a-z0-9])(bdmv|bd25|bd50|bd66|bd100|uhd[\s._-]*iso|原盘iso)(?:[^a-z0-9]|$)/i;
@@ -125,6 +129,8 @@ export function parseMediaQuality(name: string, sizeBytes = 0): MediaQualityProf
 
   const isCamOrPreRelease = RE_CAM.test(name);
   const isDiscImage = RE_DISC_IMAGE.test(name);
+  const isPureDv = dynamicRange === "dv";
+  const isExtraOrTrailer = RE_EXTRA_OR_TRAILER.test(name);
 
   let source: SourceTier = "unknown";
   if (isCamOrPreRelease) {
@@ -199,10 +205,13 @@ export function parseMediaQuality(name: string, sizeBytes = 0): MediaQualityProf
   }
   let score = effectiveRank * 1000;
 
-  // Dynamic range
+  // Dynamic range: DV+HDR/HDR10+ is safe everywhere; pure DV (no HDR fallback)
+  // risks green/purple tint on non-DV players, so demote it below SDR/HDR10.
   if (dynamicRange === "dv_hdr") score += 220;
-  else if (dynamicRange === "dv") score += 200;
-  else if (dynamicRange === "hdr10_plus") score += 180;
+  else if (dynamicRange === "dv") {
+    score -= 180;
+    tags.push("纯DV(缺HDR兼容)");
+  } else if (dynamicRange === "hdr10_plus") score += 180;
   else if (dynamicRange === "hdr") score += 150;
 
   // Source quality
@@ -233,6 +242,13 @@ export function parseMediaQuality(name: string, sizeBytes = 0): MediaQualityProf
   }
 
   if (isDiscImage) score -= 1200;
+  if (isExtraOrTrailer) {
+    score -= 1800;
+    tags.push("预告/花絮");
+  } else if (safeSize > 0 && safeSize < 30 * MIB) {
+    score -= 400;
+    tags.push("异常小体积");
+  }
   if (highBitrateTag) score += 120;
   if (highFrameRate) score += 70;
   if (videoCodec === "av1" || videoCodec === "hevc") score += 50;
@@ -275,6 +291,8 @@ export function parseMediaQuality(name: string, sizeBytes = 0): MediaQualityProf
     isRevision,
     isCamOrPreRelease,
     isDiscImage,
+    isPureDv,
+    isExtraOrTrailer,
     sizeBytes: safeSize,
     score,
     tags,
