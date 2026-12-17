@@ -349,8 +349,32 @@ describe("TaskSandbox — replace", () => {
   });
 
   it("an episode marked before it was rejected does not meet coverage (nor block a transfer) until it is reported replaced", async () => {
-    const { sandbox, old13, old24, rejectE24 } = await setup();
-    // Not requested yet → the mark is accepted...
+    const storage = new Storage115Simulator({
+      packs: {
+        old_pack: {
+          files: [
+            { path: "Show - 13 [CR 1080p].mkv", sizeBytes: 1_400_000_000 },
+            { path: "Show - 24 [CR 1080p].mkv", sizeBytes: 1_400_000_000 },
+            { path: "Show - 25 [CR 1080p].mkv", sizeBytes: 1_400_000_000 },
+          ],
+        },
+        cand_new13: { files: [{ path: "[Nekomoe] Show - 13 [1080p].mkv", sizeBytes: 1_100_000_000 }] },
+      },
+    });
+    const staging = await storage.createDirectory({ name: "staging", parentId: "root" });
+    const season = await storage.createDirectory({ name: "Season 01", parentId: "root" });
+    await storage.transferCandidate({ candidateId: "old_pack", intoDirectoryId: season });
+    const oldFiles = await storage.listTree({ directoryId: season });
+    const old13 = oldFiles.find((f) => f.path.includes("13"))!.id;
+    const old24 = oldFiles.find((f) => f.path.includes("24"))!.id;
+    const sandbox = new TaskSandbox({
+      provider: new FakeResourceProviderV2({ results: { Show: [{ id: "cand_new13", title: "[Nekomoe] Show 13 1080p" }] } }),
+      storage, stagingDirectoryId: staging, targetSeasonDirectoryIds: { 1: season }, need: [],
+      replace: { requestedEpisodes: ["S01E13", "S01E24"], hasMessages: true, untaggedMessages: 0, onReject: async () => {}, onReport: async () => {} },
+    });
+    await sandbox.captureProtectedFiles();
+    const rejectE24 = () => sandbox.rejectCurrentSource({ rejections: [{ episode: "S01E24", fileIds: [old24] }], reason: "发蓝" });
+    // Not requested yet → the mark is accepted (its old file is on disk)...
     await sandbox.markObtained({ codes: ["S01E25"] });
     // ...then the agent rejects its current file: it joins the need as a guarded episode.
     await sandbox.rejectCurrentSource({ rejections: [{ episode: "S01E25", fileIds: [old24] }], reason: "x" });
@@ -396,8 +420,9 @@ describe("TaskSandbox — replace", () => {
     await sandbox.captureProtectedFiles();
     await sandbox.rejectCurrentSource({ rejections: [{ episode: "S01E13", fileIds: [old13] }], reason: "发蓝" });
     const snap = (await sandbox.searchResources("Show")).snapshot!;
-    await sandbox.transferCandidate({ snapshotId: snap.id, candidateId: "cand_e14" });
-    // Something landed, so the marks are accepted — but E13's is still the old file.
+    const out14 = await sandbox.transferCandidate({ snapshotId: snap.id, candidateId: "cand_e14" });
+    await sandbox.moveToSeason({ moves: [{ season: 1, fileIds: out14.attempt.materializedFileIds }] });
+    // Something landed in the season dir, so the marks are accepted — but E13's is still the old file.
     await sandbox.markObtained({ codes: ["S01E13", "S01E14"] });
     expect(sandbox.isCoverageMet()).toBe(false);
     expect((await sandbox.finish()).missing).toEqual(["S01E13"]);

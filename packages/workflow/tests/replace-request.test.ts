@@ -2075,6 +2075,12 @@ describe("replace_request notifications — patrol vs user", () => {
       },
     });
     await seedV2Season(storage, title, season, ["S01E01", "S01E02"]);
+    await repository.addRejectedResources({
+      accountId: "acct_1",
+      titleKey: "tmdb_tv_42",
+      now: NOW,
+      items: [{ episode: "S01E01", linkKey: null, label: "Show.S01E01.mkv", sizeBytes: 1_000_000_000, reason: "发蓝", messageId: "msg_old" }],
+    });
     await repository.addPendingReplacements({ ...WORK, episodes: ["S01E01"], messageId: "msg_old", now: NOW });
     await queueReplaceRequest({ repository, work: WORK, now: fixedNow, createWorkflowRunId: () => "run_rr_grow", origin: "patrol" });
     let i = 0;

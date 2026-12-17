@@ -1343,7 +1343,7 @@ export class TaskSandbox {
               !this.fileBackedEpisode.has(id),
           ),
         );
-        if (deletableIds.size > 0 && dirFiles.length > 0) {
+        if (!this.replace && deletableIds.size > 0 && dirFiles.length > 0) {
           try {
             const outcome = await dedupeSeasonFiles(
               this.storage,
@@ -1586,7 +1586,7 @@ export class TaskSandbox {
             if (inferred) codesInDir!.add(inferred);
           }
           // 目录里一个视频都没有 → 判为列表滞后,标记 skip 校验。
-          if (videoCount === 0) codesInDir!.add("__SKIP_EMPTY_DIR__");
+          if (videoCount === 0 || codesInDir.size === 0) codesInDir!.add("__SKIP_EMPTY_DIR__");
         } catch {
           // 列目录失败:放行(不因存储抖动误杀)。
           codesInDir!.add("__SKIP_LIST_ERROR__");

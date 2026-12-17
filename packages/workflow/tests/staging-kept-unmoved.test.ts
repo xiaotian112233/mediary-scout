@@ -200,7 +200,9 @@ describe("discardStaging refuses while a failed move's files are still in stagin
     await sandbox.deleteFiles({ directory: "staging", fileIds: [first, second] });
     const result = await sandbox.discardStaging();
     expect(result.removed.length).toBeGreaterThan(0);
-    expect(removed).toEqual([stagingDirectoryId]);
+    // deleteFiles prunes the empty wrapper subdirectory inside staging before discardStaging removes staging itself.
+    expect(removed[removed.length - 1]).toBe(stagingDirectoryId);
+    expect(removed.filter((id) => id !== stagingDirectoryId).length).toBeLessThanOrEqual(1);
     await expect(sandbox.inspectStaging()).rejects.toThrow(/SIM_DIR_NOT_FOUND/);
   });
 
