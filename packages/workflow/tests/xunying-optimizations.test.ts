@@ -103,8 +103,8 @@ describe("candidate-grader & dead-links & composite-provider fixes", () => {
 
     const graded = gradeCandidates(
       [
-        { id: "c1", title: "1917 (2019) 2160p DV REMUX TrueHD Atmos 中字", url: "https://115.com/s/aaa" },
-        { id: "c2", title: "1917 (2019) 720p HDCAM 抢先版", url: "https://115.com/s/bbb" },
+        { id: "c1", title: "1917 (2019) 2160p DV REMUX TrueHD Atmos 中字" },
+        { id: "c2", title: "1917 (2019) 720p HDCAM 抢先版" },
       ],
       { title: "1917", mediaType: "movie", year: 2019, aliases: [] },
     );

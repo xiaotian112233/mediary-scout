@@ -87,11 +87,11 @@ describe("TaskSandbox movie release-window guard & empty-folder pruning", () => 
           files.some((f) => f.path.startsWith("沙丘系列电影合集/"))
             ? [{ id: "d_wrap", path: "沙丘系列电影合集" }]
             : [{ id: "d_wrap", path: "沙丘系列电影合集" }].filter((d) => !removedDirs.includes(d.id)),
-        removeDirectory: async ({ directoryId }) => {
+        removeDirectory: async ({ directoryId }: { directoryId: string }) => {
           removedDirs.push(directoryId);
           return { removed: [directoryId] };
         },
-        deleteFiles: async ({ fileIds }) => {
+        deleteFiles: async ({ fileIds }: { fileIds: string[] }) => {
           for (const id of fileIds) {
             const idx = files.findIndex((f) => f.id === id);
             if (idx >= 0) files.splice(idx, 1);
