@@ -992,15 +992,17 @@ function latestAiredEpisodeForSeason(
   now: Date,
 ): number {
   const lastEpisode = details.last_episode_to_air;
-  if (lastEpisode?.season_number === seasonNumber && lastEpisode.episode_number !== undefined) {
-    return lastEpisode.episode_number;
-  }
+  const tmdbLatest =
+    lastEpisode?.season_number === seasonNumber && lastEpisode.episode_number !== undefined
+      ? lastEpisode.episode_number
+      : 0;
   const utcToday = now.toISOString().slice(0, 10);
   // The patrol normally runs at 06:00 China time (22:00 UTC the previous day),
   // so a UTC date keeps an episode dated today in Asia from being counted too early.
   // Having an air_date is not having aired: TMDB publishes schedules in advance,
-  // and last_episode_to_air lags at a season premiere and for brand-new shows.
-  return Math.max(
+  // and last_episode_to_air lags at a season premiere, for brand-new shows, and
+  // on release days before TMDB refreshes the field. Take the max of both.
+  const airDateLatest = Math.max(
     0,
     ...(seasonDetails.episodes ?? [])
       .filter(
@@ -1011,6 +1013,7 @@ function latestAiredEpisodeForSeason(
       )
       .map((episode) => episode.episode_number ?? 0),
   );
+  return Math.max(tmdbLatest, airDateLatest);
 }
 
 function normalizeTitle(value: string): string {

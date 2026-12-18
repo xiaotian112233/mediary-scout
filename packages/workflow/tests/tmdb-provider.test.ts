@@ -572,7 +572,51 @@ describe("TmdbMetadataProvider", () => {
     expect(atMidnight.season.latestAiredEpisode).toBe(1);
   });
 
-  it("keeps TMDB's season-local last_episode_to_air as the main path", async () => {
+  it("advances past a lagging last_episode_to_air when season episode air_date <= UTC today", async () => {
+    const provider = new TmdbMetadataProvider({
+      readToken: "token",
+      fetchJson: async (url) => {
+        if (url.includes("/tv/226045?")) {
+          return {
+            id: 226045,
+            name: "大主宰",
+            original_name: "大主宰",
+            first_air_date: "2023-06-30",
+            number_of_episodes: 157,
+            overview: "",
+            poster_path: null,
+            backdrop_path: null,
+            last_episode_to_air: { season_number: 1, episode_number: 103 },
+            seasons: [{ season_number: 1, episode_count: 157 }],
+          };
+        }
+        if (url.includes("/tv/226045/season/1?")) {
+          return {
+            season_number: 1,
+            episodes: [
+              { episode_number: 103, air_date: "2026-12-11" },
+              { episode_number: 104, air_date: "2026-12-18" },
+              { episode_number: 105, air_date: "2026-12-25" },
+            ],
+          };
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      },
+    });
+
+    const target = await prepareTrackingTarget({
+      tmdbId: 226045,
+      mediaType: "tv",
+      seasonNumber: 1,
+      qualityPreference: "4K",
+      metadataProvider: provider,
+      now: new Date("2026-12-18T13:00:00Z"),
+    });
+
+    expect(target.season.latestAiredEpisode).toBe(104);
+  });
+
+  it("advances past stale season-local last_episode_to_air when later episodes have air_date <= UTC today", async () => {
     const provider = new TmdbMetadataProvider({
       readToken: "token",
       fetchJson: async (url) => {
@@ -615,7 +659,7 @@ describe("TmdbMetadataProvider", () => {
       now: new Date("2026-02-01T00:00:00Z"),
     });
 
-    expect(target.season.latestAiredEpisode).toBe(3);
+    expect(target.season.latestAiredEpisode).toBe(5);
     expect(target.season.totalEpisodes).toBe(5);
   });
 });
