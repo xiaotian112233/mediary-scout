@@ -1,3 +1,4 @@
+import { planLinkedDeletion, type LinkedDeletionItem, type LinkedDeletionPlan } from "./v6-optimizations.js";
 import { reconcileDiskEpisodesWithMissing } from "./v7-optimizations.js";
 export type MediaryMediaType = "anime" | "tv" | "movie";
 
@@ -303,4 +304,11 @@ export function buildNotionChangelogMarkdown(input: {
     lines.push("");
   }
   return lines.join("\n");
+}
+
+/** Confirmation-gated deletion preview across Mediary Scout, Notion, and Quark (v6 wire). */
+export function buildTriSyncDeletionPreview(
+  candidates: readonly LinkedDeletionItem[],
+): LinkedDeletionPlan {
+  return planLinkedDeletion(candidates);
 }

@@ -10,6 +10,8 @@ import type { ResourceProviderV2, ResourceSnapshotV2 } from "./fake-provider.js"
 import type { SimTreeFile, StorageV2, TransferAttemptResult } from "./storage-115-simulator.js";
 import { normalizeSeasonNames, inferSeasonFileEpisodeCode } from "./season-names.js";
 import { dedupeSeasonFiles } from "./episode-dedupe.js";
+import { detectCrossTitleFingerprintDuplicates, type FingerprintedMediaFile, type CrossTitleDuplicateMatch } from "./v6-optimizations.js";
+import { classifySharePayload, type SharePayloadKind } from "./v7-optimizations.js";
 import { isSystemicTransferBlockMessage } from "./transfer-block.js";
 import { animeSearchTabooWarnings, type SearchProfile } from "./search-profile.js";
 import { isPrematureDiscRelease, movieDaysSinceRelease, MOVIE_DISC_MIN_DAYS, MOVIE_SUBTITLE_FALLBACK_MIN_DAYS, type AuditEvent } from "../domain.js";
@@ -1094,12 +1096,27 @@ export class TaskSandbox {
     // A systemic block ONLY when nothing actually landed — a provider can mark an
     // attempt failed yet materialize files (e.g. quark); the truth is the landing
     // point (staging / materializedFileIds), not the status flag.
+    const stagingNames = staging.map((entry) => entry.path);
+    const payloadClassification =
+      stagingNames.length > 0 && attempt.materializedFileIds.length === 0
+        ? classifySharePayload(stagingNames)
+        : undefined;
+    if (payloadClassification && payloadClassification.kind !== "video") {
+      console.log(
+        `[transfer-payload] candidate=${input.candidateId} kind=${payloadClassification.kind} label=${payloadClassification.label} files=${stagingNames.length}`,
+      );
+    }
     const nothingLanded = staging.length === 0 && attempt.materializedFileIds.length === 0;
     const systemicBlock =
       attempt.status === "failed" && nothingLanded && isSystemicTransferBlockMessage(attempt.providerMessage)
         ? { reason: attempt.providerMessage!.trim() }
         : undefined;
-    return { attempt, staging, ...(systemicBlock ? { systemicBlock } : {}) };
+    return {
+      attempt,
+      staging,
+      ...(systemicBlock ? { systemicBlock } : {}),
+      ...(payloadClassification ? { payloadClassification } : {}),
+    };
   }
 
   /** MOVIE-ONLY: transfer an AGENT-ORDERED list of candidates the agent judged to
@@ -2733,3 +2750,17 @@ export class TaskSandbox {
     }
   }
 }
+
+/** Read-only cross-TMDB duplicate fingerprint check (v6 wire; never deletes files). */
+export function findCrossTitleDuplicates(
+  files: readonly FingerprintedMediaFile[],
+  options: { toleranceBytes?: number } = {},
+): CrossTitleDuplicateMatch[] {
+  const matches = detectCrossTitleFingerprintDuplicates(files, options);
+  if (matches.length > 0) {
+    console.log(`[cross-title-dedupe] detected ${matches.length} potential cross-TMDB duplicate(s) (read-only)`);
+  }
+  return matches;
+}
+
+export type { SharePayloadKind };

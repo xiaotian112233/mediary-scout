@@ -43,6 +43,7 @@ import {
   llmConfigError,
   resolveRuntimeSelectionPreference,
   formatDailyDigestPushText,
+  validateProbeBaseUrl,
   scheduledDigestItems,
   getTrackedSeasonStatusView,
   importForeignWorkAsMovie,
@@ -1956,12 +1957,18 @@ async function pushNotificationsSince(
           createdAt: new Date().toISOString(),
           trigger: "scheduled",
         };
+        const digestPreview = digest.body.replace(/\s+/g, " ").slice(0, 600);
         try {
           await sendPushNotifications({ repository: settings, notification: digest });
-        } catch (error) {
-          console.error(
-            `[media-track] digest push failed: ${error instanceof Error ? error.message : String(error)}`,
+          console.log(
+            `[daily-digest] sent account=${accountId} items=${scheduled.length} title=${JSON.stringify(digest.title)} body=${JSON.stringify(digestPreview)}`,
           );
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          console.error(
+            `[daily-digest] failed account=${accountId} items=${scheduled.length} error=${JSON.stringify(msg)} body=${JSON.stringify(digestPreview)}`,
+          );
+          console.error(`[media-track] digest push failed: ${msg}`);
         }
       }
 
@@ -4448,4 +4455,13 @@ export async function connectPan123Token(rawToken: string): Promise<{ providerUi
     );
   }
   return bindPan123ConnectedStorage(trimmed);
+}
+
+/** SSRF & owner-only guard for probing external search-source base URLs (v6 wire). */
+export function assertSafeProbeBaseUrl(rawUrl: string, isOwner: boolean): string {
+  const verdict = validateProbeBaseUrl({ rawUrl, isOwner });
+  if (!verdict.ok) {
+    throw new Error(verdict.reason);
+  }
+  return verdict.normalizedUrl;
 }

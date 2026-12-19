@@ -83,27 +83,47 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
     const add = (kw: string) => {
       const cleaned = kw.trim();
       const key = cleaned.toLowerCase();
-      if (cleaned.length < 2 || seen.has(key)) return;
+      if (cleaned.length < 2 || seen.has(key) || out.length >= 3) return;
       seen.add(key);
       out.push(cleaned);
     };
     const stripped = primary
       .replace(/\s*(?:第\s*[一二三四五六七八九十\d]+\s*季|season\s*\d+|s\d{1,2})\b/gi, "")
       .trim();
+    // Normalize Chinese/Arabic season markers (e.g. 第七季 <-> 第7季 <-> S07)
+    const cnToNum: Record<string, number> = {
+      一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10,
+    };
+    const cnMatch = /第\s*([一二三四五六七八九十])\s*季/.exec(primary);
+    if (cnMatch) {
+      const n = cnToNum[cnMatch[1]!];
+      if (n !== undefined) {
+        add(primary.replace(cnMatch[0], `第${n}季`));
+        add(primary.replace(cnMatch[0], `S${String(n).padStart(2, "0")}`));
+      }
+    } else {
+      const numMatch = /(?:第\s*(\d{1,2})\s*季|season\s*(\d{1,2})|\bS(\d{1,2})\b)/i.exec(primary);
+      const n = numMatch ? Number(numMatch[1] ?? numMatch[2] ?? numMatch[3]) : NaN;
+      if (Number.isFinite(n) && n >= 1 && n <= 99) {
+        add(primary.replace(numMatch![0], `S${String(n).padStart(2, "0")}`));
+        add(primary.replace(numMatch![0], `第${n}季`));
+      }
+    }
     if (stripped && stripped !== primary.trim()) add(stripped);
     for (const alias of this.gradingContext.aliases) {
       add(alias);
-      if (out.length >= 2) break;
     }
-    return out.slice(0, 2);
+    return out.slice(0, 3);
   }
 
   async search(keyword: string): Promise<ResourceSnapshotV2> {
     let snapshot = await this.provider.search({ keyword, workflowRunId: this.workflowRunId });
+    const fallbackUsed: string[] = [];
     // Quota-safe deterministic fallback: only when primary returns zero candidates,
-    // try up to 2 deduplicated fallback keywords (season-stripped or alias) and stop early.
+    // try up to 3 deduplicated fallback keywords (season normalized / stripped / alias) and stop early.
     if (snapshot.candidates.length === 0) {
       for (const fallbackKw of this.buildFallbackKeywords(keyword)) {
+        fallbackUsed.push(fallbackKw);
         const alt = await this.provider.search({ keyword: fallbackKw, workflowRunId: this.workflowRunId });
         if (alt.candidates.length > 0) {
           snapshot = alt;
@@ -143,6 +163,9 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
     if (rejectedDropped > 0) {
       console.log(`[user-message] filtered ${rejectedDropped} user-rejected candidate(s) from search ${JSON.stringify(keyword)}`);
     }
+    console.log(
+      `[search-funnel] kw=${JSON.stringify(keyword)} raw=${snapshot.candidates.length} kept=${kept.length} dead_dropped=${deadDropped} rejected_dropped=${rejectedDropped} fallback_used=${JSON.stringify(fallbackUsed)}`,
+    );
     // Persist the UNION of every candidate ever observed under this snapshot id,
     // not just this call's filtered view: a candidate the agent already transferred
     // in an earlier search must stay in the persisted snapshot even if a later

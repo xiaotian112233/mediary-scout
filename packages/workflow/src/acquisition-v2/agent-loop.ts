@@ -1,5 +1,6 @@
 import { AGENT_MEMORY_WRITE_KINDS, fenceMemory, stripMemoryFence } from "../agent-memory.js";
 import { AgentContentFilterError } from "../agent-error.js";
+import { trimMessagesToTokenBudget } from "./v7-optimizations.js";
 import { generateText, stepCountIs, type LanguageModel, type ToolSet } from "ai";
 import { z } from "zod";
 import type { SearchHistoryEntry, TaskSandbox } from "./sandbox.js";
@@ -405,11 +406,19 @@ export async function runAcquisitionAgent(
       : {}),
   });
   const maxSteps = request.maxSteps ?? DEFAULT_MAX_STEPS;
-  const generateAgentTurn = (system: string, prompt: string, toolSet: ToolSet, stepLimit: number) =>
-    generateText({
+  const generateAgentTurn = (system: string, prompt: string, toolSet: ToolSet, stepLimit: number) => {
+    const budgeted = trimMessagesToTokenBudget(
+      [
+        { role: "system", content: system },
+        ...prompt.split("\n\n").filter(Boolean).map((chunk) => ({ role: "user", content: chunk })),
+      ],
+      900_000,
+    );
+    const trimmedPrompt = budgeted.slice(1).map((m) => m.content).join("\n\n") || prompt;
+    return generateText({
       model: request.model,
       system,
-      prompt,
+      prompt: trimmedPrompt,
       tools: toolSet,
       // Five stops: step cap (cost/runaway), repetition (agent crazy), systemic
       // transfer block (account quota/auth — every candidate will fail, stop grinding),
@@ -439,6 +448,7 @@ export async function runAcquisitionAgent(
         return overriddenSystem ? { system: overriddenSystem } : undefined;
       },
     });
+  };
 
   let result = await generateAgentTurn(request.system, request.prompt, tools, maxSteps);
   let steps = Math.max(result.steps?.length ?? 0, result.finishReason === "content-filter" ? 1 : 0);

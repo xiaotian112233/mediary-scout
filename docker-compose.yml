@@ -124,7 +124,7 @@ services:
       - mediary-data:/app/data
     # Host port configurable (WEB_PORT) in case 3000 is taken on the host.
     ports:
-      - "${WEB_PORT:-3000}:3000"
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
     # Probes /api/health, which reads the DB through the app's real query path —
     # so `docker ps` shows "unhealthy" if the app can't reach postgres (e.g. the
     # 2026-07-21 wedge), not just when the process dies. Runs inside the container
