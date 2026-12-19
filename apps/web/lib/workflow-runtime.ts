@@ -2364,11 +2364,20 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
     const sync = tmdbSeasonMetadataSync();
     const accountId = await getCurrentAccountId();
     const { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference } = await getAgentModel(getAccountScopedSettings(accountId));
+    const resourceProvider = await getWorkerResourceProvider();
+    const storage = await getWorkerStorageExecutor(accountId);
     const parents = await getWorkerStorageParents(accountId);
+    const resolveAccountContext = buildAccountContextResolver();
+    const onAuthErrorFreeze = (id: string, reason: string) => freezeConnectedStorage(id, reason);
+    const guardMayStartRun = () => {
+      const allowed = mayStartRun();
+      if (!allowed) heldBack = true;
+      return allowed;
+    };
     result = await runScheduledType3Monitoring({
       repository,
-      resourceProvider: await getWorkerResourceProvider(),
-      storage: await getWorkerStorageExecutor(accountId),
+      resourceProvider,
+      storage,
       model,
       llmConfig,
       ...(preferredLanguage === undefined ? {} : { preferredLanguage }),
@@ -2380,13 +2389,9 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
       staleActiveRunTimeoutMs: 30 * 60 * 1000,
       maxConcurrentRuns: await getPatrolConcurrency(repository),
       resolveDriveId: defaultDriveIdOf,
-      resolveAccountContext: buildAccountContextResolver(),
-      onAuthErrorFreeze: (id, reason) => freezeConnectedStorage(id, reason),
-      mayStartRun: () => {
-        const allowed = mayStartRun();
-        if (!allowed) heldBack = true;
-        return allowed;
-      },
+      resolveAccountContext,
+      onAuthErrorFreeze,
+      mayStartRun: guardMayStartRun,
       ...(sync ? { syncSeasonMetadata: sync } : {}),
     });
     // Release this call's slots (as on a failure) and do not stamp a completed sweep,
@@ -2401,6 +2406,44 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
       await pushNotificationsSince(repository, startedAt, { sweep: true });
       return { skipped: "update_in_progress" as const, outcomes: result };
     };
+    if (heldBack) return await stopForUpdate();
+    // Unified patrol pipeline: drain patrol-queued replace_request runs right here
+    // BEFORE sending the single consolidated digest push, so reconciliation, gap-fill,
+    // and replacement all report into one 每日巡检 summary instead of two separate pushes.
+    const MAX_SWEEP_REPLACE_DRAINS = 50;
+    let drainedReplaceCount = 0;
+    for (let i = 0; i < MAX_SWEEP_REPLACE_DRAINS; i++) {
+      if (!guardMayStartRun()) break;
+      try {
+        const replace = await runQueuedReplaceRequest({
+          repository,
+          resourceProvider,
+          storage,
+          model,
+          llmConfig,
+          ...(preferredLanguage === undefined ? {} : { preferredLanguage }),
+          ...(qualityPreference === undefined ? {} : { qualityPreference }),
+          ...(selectionPreference === undefined ? {} : { selectionPreference }),
+          storageParentDirectoryId: parents.tv,
+          animeStorageParentDirectoryId: parents.anime,
+          moviesParentDirectoryId: parents.movies,
+          resolveAccountContext,
+          onAuthErrorFreeze,
+          mayStartRun: guardMayStartRun,
+          ...(sync ? { syncSeasonMetadata: sync } : {}),
+        });
+        if (replace.status === "idle") break;
+        drainedReplaceCount += 1;
+      } catch (error) {
+        console.error(
+          `[patrol] inline replace_request drain failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        break;
+      }
+    }
+    if (drainedReplaceCount > 0) {
+      console.log(`[patrol] drained ${drainedReplaceCount} queued replace_request run(s) before digest push`);
+    }
     if (heldBack) return await stopForUpdate();
     try {
       const janitor = await sweepOrphanStagingDirs({

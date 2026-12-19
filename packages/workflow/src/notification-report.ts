@@ -453,10 +453,18 @@ export function landedSize(report: NotificationReport): { label: string; value: 
   return { label: "每集", value: `约 ${formatBytes(totalBytes / fileCount)}` };
 }
 
+/** Remove Markdown bold markers (`**text**`) so plain-text push channels never
+ *  display raw asterisks. */
+export function stripMarkdownBold(text: string): string {
+  return text.replace(/\*\*/g, "");
+}
+
 /**
- * One consolidated digest for a whole scheduled sweep, so a daily routine
- * pushes a single message instead of one per show. Shows that changed get a
- * detail line; shows checked with nothing to do collapse into a tail count.
+ * One consolidated digest for a whole scheduled sweep (reconciliation + gap-fill
+ * + inline drained patrol replace runs), so a daily routine pushes a single
+ * clean message. Grouped into plain-text sections without `**` markers so both
+ * plain-text channels (Bark/WeCom text) and Markdown channels (Server酱) render
+ * cleanly.
  */
 export function formatDailyDigestPushText(
   notifications: NotificationEvent[],
@@ -468,60 +476,80 @@ export function formatDailyDigestPushText(
 
   // No "每日巡检" header line: the push's title field already carries it, and a
   // repeated heading rendered a duplicate title under it (same fix as the movie
-  // notification). The body is just the per-show list.
+  // notification). The body is just the grouped per-show summary.
   if (changed.length === 0) {
     return `本次巡检无更新，已检查 ${withReport.length} 部追踪剧集。`;
   }
 
-  const lines: string[] = [];
+  const gainedLines: string[] = [];
+  const missingLines: string[] = [];
+  const otherLines: string[] = [];
+
   for (const notification of changed) {
     const report = notification.report;
     if (report === undefined) {
       continue;
     }
-    const head = report.seasonLabel ? `${report.titleName} ${report.seasonLabel}` : report.titleName;
+    const head = stripMarkdownBold(
+      report.seasonLabel ? `${report.titleName} ${report.seasonLabel}` : report.titleName,
+    );
     const size = landedSize(report);
     const sizeSuffix = size ? ` · ${size.value}` : "";
-    let detail: string;
+    const source = opts?.sourceLabelById?.get(notification.id);
+    const sourceSuffix = source ? ` · 来自${source}` : "";
+
     if (notification.kind === "tracking_completed") {
       // Even a finale should say WHICH episodes were the last to land + size,
       // so a single push carries real information, not just "追完".
       const gained = report.newlyObtained.length > 0 ? `（补齐 ${report.newlyObtained.join("、")}）` : "";
-      detail = `🎉 追完，全部获取${gained}${sizeSuffix}`;
+      const detail = stripMarkdownBold(`🎉 追完，全部获取${gained}${sizeSuffix}`);
+      gainedLines.push(`- ${head} — ${detail}${sourceSuffix}`);
     } else if (report.status === "acquired") {
       // A film the patrol landed has no episodes: its own lines (入库, a 字幕兜底
       // warning) and its size, as its single push would have said.
-      detail = `${report.lines.join(" · ")}${sizeSuffix}`;
-    } else {
-      const segments: string[] = [];
-      if (report.newlyObtained.length > 0) {
-        segments.push(`新增 ${report.newlyObtained.join("、")}${sizeSuffix}`);
-      }
+      const detail = stripMarkdownBold(`${report.lines.join(" · ")}${sizeSuffix}`);
+      gainedLines.push(`- ${head} — ${detail}${sourceSuffix}`);
+    } else if (report.newlyObtained.length > 0) {
+      const segments: string[] = [`新增 ${report.newlyObtained.join("、")}${sizeSuffix}`];
       if (report.realMissing.length > 0) {
-        segments.push(`缺 ${report.realMissing.join("、")}`);
+        segments.push(`仍缺 ${report.realMissing.join("、")}`);
       }
+      const detail = stripMarkdownBold(segments.join(" · "));
+      gainedLines.push(`- ${head} — ${detail}${sourceSuffix}`);
+    } else if (report.realMissing.length > 0 || report.status === "no_coverage") {
+      const detail =
+        report.realMissing.length > 0
+          ? stripMarkdownBold(`缺 ${report.realMissing.join("、")}`)
+          : stripMarkdownBold(report.lines[0] || "暂未找到可用资源");
+      missingLines.push(`- ${head} — ${detail}${sourceSuffix}`);
+    } else {
       // No episode delta this sweep → fall back to the report's concrete progress
       // line ("已获取至最新第 6 集"), never a content-free "已更新".
-      detail = segments.join(" · ") || report.lines[0] || "已是最新";
+      const detail = stripMarkdownBold(report.lines[0] || "已是最新");
+      otherLines.push(`- ${head} — ${detail}${sourceSuffix}`);
     }
-    // Markdown: bold name + bullet, so Server酱 renders a real list, not a flat
-    // text blob (desp is markdown; bare "·" lines read as a wall of plain text).
-    // Source-drive suffix only present when the push layer passes the map (≥2 drives).
-    const source = opts?.sourceLabelById?.get(notification.id);
-    const sourceSuffix = source ? ` · 来自${source}` : "";
-    lines.push(`- **${head}** — ${detail}${sourceSuffix}`);
   }
 
+  const sections: string[] = [];
+  if (gainedLines.length > 0) {
+    sections.push(["本次已新增：", ...gainedLines].join("\n"));
+  }
+  if (missingLines.length > 0) {
+    sections.push(["仍缺集：", ...missingLines].join("\n"));
+  }
+  if (otherLines.length > 0) {
+    sections.push(["其他进展：", ...otherLines].join("\n"));
+  }
   if (unchanged > 0) {
     // Name the shows checked-with-nothing-to-do, don't just count them.
     const names = withReport
       .filter((notification) => notification.kind === "already_current")
       .map((notification) => notification.report?.titleName)
-      .filter((name): name is string => Boolean(name));
-    lines.push("");
-    lines.push(
+      .filter((name): name is string => Boolean(name))
+      .map(stripMarkdownBold);
+    sections.push(
       names.length > 0 ? `其余已是最新：${names.join("、")}` : `其余 ${unchanged} 部已是最新。`,
     );
   }
-  return lines.join("\n");
+  return sections.join("\n\n");
 }
