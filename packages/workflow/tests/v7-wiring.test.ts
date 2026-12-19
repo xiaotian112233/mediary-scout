@@ -11,7 +11,7 @@ describe("v6/v7 production wiring", () => {
   it("normalizes Chinese/Arabic season numerals in fallback keywords and logs funnel", async () => {
     const queried: string[] = [];
     const fakeProvider: ResourceProvider = {
-      search: vi.fn(async ({ keyword }) => {
+      search: vi.fn(async ({ keyword }: { keyword: string }) => {
         queried.push(keyword);
         return {
           id: `snap_${queried.length}`,
