@@ -23,9 +23,11 @@ describe("v6/v7 production wiring", () => {
               ? [
                   {
                     id: "cand_1",
+                    snapshotId: `snap_${queried.length}`,
                     index: 0,
                     title: "武动乾坤 S07E06 4K",
                     type: "quark" as const,
+                    source: "fake",
                     providerPayload: { url: "https://pan.quark.cn/s/abcdef123456" },
                   },
                 ]
