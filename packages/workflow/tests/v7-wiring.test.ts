@@ -15,8 +15,9 @@ describe("v6/v7 production wiring", () => {
         queried.push(keyword);
         return {
           id: `snap_${queried.length}`,
+          provider: "fake",
           keyword,
-          capturedAt: "2026-12-19T00:00:00Z",
+          createdAt: "2026-12-19T00:00:00Z",
           candidates:
             keyword === "武动乾坤 S07"
               ? [
@@ -24,7 +25,7 @@ describe("v6/v7 production wiring", () => {
                     id: "cand_1",
                     index: 0,
                     title: "武动乾坤 S07E06 4K",
-                    type: "quark",
+                    type: "quark" as const,
                     providerPayload: { url: "https://pan.quark.cn/s/abcdef123456" },
                   },
                 ]
@@ -41,8 +42,8 @@ describe("v6/v7 production wiring", () => {
         gradingContext: {
           title: "武动乾坤",
           aliases: ["Martial Universe"],
-          seasonNumber: 7,
-          year: 2019,
+          seasons: [7],
+          releaseYear: 2019,
           mediaKind: "anime",
         },
       });
